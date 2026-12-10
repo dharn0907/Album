@@ -735,8 +735,8 @@ async def search_album(
 
     detector = recognizer = index = None
     try:
-        detector = SCRFDDetector()
-        recognizer = FaceRecognizer()
+        detector = SCRFDDetector(model_name=ACTIVE_FACE_DETECTOR)
+        recognizer = FaceRecognizer(model_name=ACTIVE_FACE_RECOGNIZER)
         detections = detector.detect(image)
         if not detections:
             raise HTTPException(422, "No face was detected in the reference image.")
