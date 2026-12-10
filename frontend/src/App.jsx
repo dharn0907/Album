@@ -1,4 +1,4 @@
-﻿import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import axios from "axios";
 import {
   LayoutDashboard, Images, Search, Settings, Plus, Upload,
@@ -36,6 +36,7 @@ function App() {
   const [indexing, setIndexing] = useState(false);
   const [indexStatus, setIndexStatus] = useState(null);
   const [searchResults, setSearchResults] = useState([]);
+  const [viewPhoto, setViewPhoto] = useState(null);
   const uploadRef = useRef(null);
   const referenceRef = useRef(null);
 
@@ -216,9 +217,23 @@ function App() {
     }
   }
 
+  useEffect(() => {
+    if (!searchAlbum || !(indexing || indexStatus?.status === "indexing")) return;
+    const timer = window.setInterval(() => refreshIndexStatus(searchAlbum), 800);
+    return () => window.clearInterval(timer);
+  }, [searchAlbum, indexing, indexStatus?.status]);
+
+  const indexTotal = Number(indexStatus?.photos ?? albums.find(a => a.id === searchAlbum)?.photos ?? 0);
+  const indexProcessed = Math.min(indexTotal, Number(indexStatus?.processed_photos ?? (indexStatus?.status === "ready" ? indexStatus?.photos : 0) ?? 0));
+  const indexRemaining = Math.max(0, indexTotal - indexProcessed);
+  const indexPercent = indexTotal > 0 ? Math.round(indexProcessed / indexTotal * 100) : 0;
+  const indexRunning = indexing || indexStatus?.status === "indexing";
+  const indexReady = indexStatus?.status === "ready" && !indexRunning;
+
   async function runIndexing() {
     if (!searchAlbum) { notify("Choose an album first."); return; }
     setIndexing(true);
+    setIndexStatus(prev => ({ ...(prev || {}), status: "indexing", photos: indexTotal, processed_photos: 0 }));
     setSearchResults([]);
     try {
       const response = await api.post(`/api/albums/${searchAlbum}/index`);
@@ -237,6 +252,7 @@ function App() {
       notify("Choose an album and upload a reference face first.");
       return;
     }
+    if (!indexReady) { notify("Please wait until album indexing is complete."); return; }
     setSearching(true);
     setSearchResults([]);
     try {
@@ -398,7 +414,13 @@ function App() {
                     {albums.map(a => <option key={a.id} value={a.id}>{a.name}</option>)}
                   </select>
                   <div className="model-note" style={{ marginTop: 10 }}>
-                    {indexStatus?.status === "ready" ? `Indexed: ${indexStatus.faces ?? indexStatus.face_count ?? 0} faces` : `Index status: ${indexStatus?.status || "not indexed"}`}
+                    {indexReady ? `Ready · ${indexStatus.faces ?? indexStatus.face_count ?? 0} faces indexed` : `Index status: ${indexStatus?.status || "not indexed"}`}
+                  </div>
+                  <div className={`index-progress-card ${indexRunning ? "is-indexing" : indexReady ? "is-complete" : ""}`}>
+                    <div className="index-progress-heading"><div className="index-progress-icon"><ScanFace size={19}/></div><div><strong>{indexRunning ? "Building your face index" : indexReady ? "Your album is ready" : "Album indexing"}</strong><span>{indexRunning ? "Finding and processing faces in every photo" : indexReady ? "All album photos have been processed" : "Start indexing to prepare your photos for search"}</span></div>{indexRunning ? <RefreshCw className="spin index-live-icon" size={18}/> : indexReady ? <CheckCircle2 className="index-done-icon" size={19}/> : <Clock3 className="index-wait-icon" size={18}/>}</div>
+                    <div className="index-progress-track"><div className="index-progress-fill" style={{ width: `${indexReady ? 100 : indexPercent}%` }}/></div>
+                    <div className="index-progress-stats"><div><strong>{indexTotal}</strong><span>Photos added</span></div><div><strong>{indexReady ? indexTotal : indexProcessed}</strong><span>Processed</span></div><div><strong>{indexReady ? 0 : indexRemaining}</strong><span>Remaining</span></div></div>
+                    <div className="index-progress-foot"><span>{indexRunning ? "Processing photos…" : indexReady ? "Index complete" : "Waiting to start"}</span><strong>{indexReady ? 100 : indexPercent}%</strong></div>
                   </div>
                   <button className="subtle-button" style={{ marginTop: 10, width: "100%", justifyContent: "center" }} disabled={!searchAlbum || indexing} onClick={runIndexing}>
                     {indexing ? <><RefreshCw size={16} className="spin"/> Indexing album...</> : <><ScanFace size={16}/> {indexStatus?.status === "ready" ? "Rebuild face index" : "Build initial face index"}</>}
@@ -413,9 +435,10 @@ function App() {
                       <><div className="upload-circle"><CloudUpload size={25}/></div><strong>Choose a reference photo</strong><span>Browse files from your device</span><small>JPG, PNG or WEBP</small></>}
                   </button>
                   <div className="privacy-note"><ShieldCheck size={17}/><span>Reference image is selected locally. Temporary processing will be handled by the backend when connected.</span></div>
-                  <button className="primary-button search-submit" disabled={searching} onClick={startSearch}>
+                  {indexReady && <button className="primary-button search-submit" disabled={searching || !reference} onClick={startSearch}>
                     {searching ? <><RefreshCw size={17} className="spin"/> Preparing...</> : <><Search size={17}/> Search faces</>}
-                  </button>
+                  </button>}
+                  {indexRunning && <div className="search-wait-message"><RefreshCw size={15} className="spin"/> Search will appear when indexing is complete.</div>}
                 </section>
 
                 <section className="search-info-panel">
@@ -432,10 +455,10 @@ function App() {
               {searchResults.length ? (
                 <div className="photo-grid" style={{ marginTop: 24 }}>
                   {searchResults.map(match => (
-                    <div className="photo-card" key={match.photo_id}>
+                    <button className="photo-card result-photo-card" key={match.photo_id} type="button" onClick={() => setViewPhoto(match)} aria-label={`Open ${match.name} full size`}>
                       <img src={match.url} alt={match.name}/>
-                      <div className="photo-overlay"><span>{match.name} · {(match.similarity * 100).toFixed(1)}%</span></div>
-                    </div>
+                      <div className="photo-overlay"><span>{match.name} · {(match.similarity * 100).toFixed(1)}%</span><span className="result-open-hint">View full photo</span></div>
+                    </button>
                   ))}
                 </div>
               ) : (
@@ -491,6 +514,13 @@ function App() {
           </form>
         </div>
       )}
+      {viewPhoto && <div className="photo-viewer-backdrop" onClick={() => setViewPhoto(null)}>
+        <div className="photo-viewer" role="dialog" aria-modal="true" aria-label="Full-size search result photo" onClick={event => event.stopPropagation()}>
+          <button className="photo-viewer-close" type="button" onClick={() => setViewPhoto(null)} aria-label="Close photo viewer"><X size={22}/></button>
+          <img src={viewPhoto.url} alt={viewPhoto.name}/>
+          <div className="photo-viewer-caption"><strong>{viewPhoto.name}</strong><span>{(viewPhoto.similarity * 100).toFixed(1)}% similarity</span></div>
+        </div>
+      </div>}
       {notice && <div className="toast"><CheckCircle2 size={18}/>{notice}</div>}
     </div>
   );
