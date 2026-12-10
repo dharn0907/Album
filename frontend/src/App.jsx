@@ -32,6 +32,7 @@ function App() {
   const [notice, setNotice] = useState("");
   const [detector, setDetector] = useState("scrfd_10g_kps");
   const [recognizer, setRecognizer] = useState("arcface_r50");
+  const [modelCatalog, setModelCatalog] = useState({ detectors: [], recognizers: [] });
   const [searching, setSearching] = useState(false);
   const [indexing, setIndexing] = useState(false);
   const [indexStatus, setIndexStatus] = useState(null);
@@ -39,6 +40,22 @@ function App() {
   const [viewPhoto, setViewPhoto] = useState(null);
   const uploadRef = useRef(null);
   const referenceRef = useRef(null);
+
+  useEffect(() => {
+    let active = true;
+    api.get("/api/models").then(({ data }) => {
+      if (!active) return;
+      setModelCatalog(data);
+      setDetector(data.detector);
+      setRecognizer(data.recognizer);
+    }).catch(() => {
+      if (active) notify("Could not load model availability from the backend.");
+    });
+    return () => { active = false; };
+  }, []);
+
+  const selectedDetectorInstalled = modelCatalog.detectors.find(model => model.id === detector)?.installed;
+  const selectedRecognizerInstalled = modelCatalog.recognizers.find(model => model.id === recognizer)?.installed;
 
   const totalPhotos = useMemo(
     () => Object.values(photos).reduce((sum, list) => sum + list.length, 0),
@@ -82,6 +99,21 @@ function App() {
       active = false;
     };
   }, []);
+
+  async function saveModelPreferences() {
+    try {
+      const { data } = await api.post("/api/models/preferences", { detector, recognizer });
+      notify(data.message || "Model preferences saved.");
+      const refreshed = await api.get("/api/models");
+      setModelCatalog(refreshed.data);
+    } catch (error) {
+      const detail = error.response?.data?.detail;
+      const message = typeof detail === "string" ? detail : detail?.missing
+        ? `Download required model files first: ${detail.missing.join(", ")}`
+        : "Could not save model preferences.";
+      notify(message);
+    }
+  }
 
   function notify(message) {
     setNotice(message);
@@ -481,7 +513,7 @@ function App() {
                     <option value="scrfd_10g_kps">SCRFD 10G KPS</option>
                     <option value="scrfd_34g">SCRFD 34G</option>
                   </select>
-                  <div className="model-note"><CheckCircle2 size={15}/> Downloaded and tested: SCRFD 10G KPS</div>
+                  <div className={`model-note ${selectedDetectorInstalled ? "" : "pending"}`}>{selectedDetectorInstalled ? <CheckCircle2 size={15}/> : <Clock3 size={15}/>} {selectedDetectorInstalled ? "Selected detector model is installed" : "Selected detector is not downloaded yet"}</div>
                 </section>
                 <section className="settings-card">
                   <div className="settings-card-icon purple"><Sparkles size={21}/></div><h3>Face recognizer</h3><p>Choose the model responsible for comparing facial features.</p>
@@ -493,10 +525,10 @@ function App() {
                     <option value="adaface_ir101">AdaFace IR101</option>
                     <option value="mobilefacenet">MobileFaceNet</option>
                   </select>
-                  <div className="model-note pending"><Clock3 size={15}/> Recognition model integration pending</div>
+                  <div className={`model-note ${selectedRecognizerInstalled ? "" : "pending"}`}>{selectedRecognizerInstalled ? <CheckCircle2 size={15}/> : <Clock3 size={15}/>} {selectedRecognizerInstalled ? "Selected recognition model is installed" : "Selected recognition model is not downloaded yet"}</div>
                 </section>
               </div>
-              <div className="settings-footer"><div><strong>Model preferences</strong><p>Selections are currently stored in this browser session.</p></div><button className="primary-button" onClick={() => notify("Selections saved for this session. Backend configuration integration is pending.")}>Save preferences</button></div>
+              <div className="settings-footer"><div><strong>Model preferences</strong><p>Preferences are saved by the backend. Re-index albums after changing models.</p></div><button className="primary-button" onClick={saveModelPreferences}>Save preferences</button></div>
             </>
           )}
         </div>
