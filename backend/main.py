@@ -80,12 +80,16 @@ def initialize_database():
                 status TEXT NOT NULL DEFAULT 'not_indexed',
                 face_count INTEGER NOT NULL DEFAULT 0,
                 photo_count INTEGER NOT NULL DEFAULT 0,
+                processed_photo_count INTEGER NOT NULL DEFAULT 0,
                 detector_name TEXT,
                 recognizer_name TEXT,
                 indexed_at TIMESTAMP,
                 FOREIGN KEY(album_id) REFERENCES albums(id) ON DELETE CASCADE
             )
         """)
+        state_columns = {row["name"] for row in connection.execute("PRAGMA table_info(album_index_state)").fetchall()}
+        if "processed_photo_count" not in state_columns:
+            connection.execute("ALTER TABLE album_index_state ADD COLUMN processed_photo_count INTEGER NOT NULL DEFAULT 0")
 
 
 def album_folder_name(album_id: str, album_name: str) -> str:
@@ -294,22 +298,22 @@ def build_album_index(album_id: str):
         with get_connection() as connection:
             connection.execute("""
                 INSERT INTO album_index_state(
-                    album_id, status, face_count, photo_count,
+                    album_id, status, face_count, photo_count, processed_photo_count,
                     detector_name, recognizer_name, indexed_at
                 )
-                VALUES (?, 'indexing', 0, 0, ?, ?, NULL)
+                VALUES (?, 'indexing', 0, ?, 0, ?, ?, NULL)
                 ON CONFLICT(album_id) DO UPDATE SET
-                    status='indexing', face_count=0, photo_count=0,
+                    status='indexing', face_count=0, photo_count=excluded.photo_count,
+                    processed_photo_count=0,
                     detector_name=excluded.detector_name,
                     recognizer_name=excluded.recognizer_name, indexed_at=NULL
-            """, (album_id, FACE_DETECTOR, FACE_RECOGNIZER))
+            """, (album_id, len(photos), FACE_DETECTOR, FACE_RECOGNIZER))
 
+        processed_photos = 0
         for photo in photos:
             image_path = paths["photos"] / photo["filename"]
             image = cv2.imread(str(image_path))
-            if image is None:
-                continue
-            detections = detector.detect(image)
+            detections = detector.detect(image) if image is not None else []
             rows = []
             for detection in detections:
                 embedding = recognizer.get_embedding_from_detection(image, detection)
@@ -330,6 +334,13 @@ def build_album_index(album_id: str):
                         ) VALUES (?, ?, ?, ?, ?, ?)
                     """, rows)
                 inserted += len(rows)
+
+            processed_photos += 1
+            with get_connection() as connection:
+                connection.execute(
+                    "UPDATE album_index_state SET processed_photo_count = ?, face_count = ? WHERE album_id = ?",
+                    (processed_photos, inserted, album_id),
+                )
 
         base = faiss.IndexFlatIP(EMBEDDING_DIM)
         index = faiss.IndexIDMap2(base)
@@ -359,17 +370,18 @@ def build_album_index(album_id: str):
         with get_connection() as connection:
             connection.execute("""
                 INSERT INTO album_index_state(
-                    album_id, status, face_count, photo_count,
+                    album_id, status, face_count, photo_count, processed_photo_count,
                     detector_name, recognizer_name, indexed_at
                 )
-                VALUES (?, 'ready', ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                VALUES (?, 'ready', ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
                 ON CONFLICT(album_id) DO UPDATE SET
                     status='ready', face_count=excluded.face_count,
                     photo_count=excluded.photo_count,
+                    processed_photo_count=excluded.processed_photo_count,
                     detector_name=excluded.detector_name,
                     recognizer_name=excluded.recognizer_name,
                     indexed_at=CURRENT_TIMESTAMP
-            """, (album_id, inserted, len(photos), FACE_DETECTOR, FACE_RECOGNIZER))
+            """, (album_id, inserted, len(photos), processed_photos, FACE_DETECTOR, FACE_RECOGNIZER))
 
         return {
             "album_id": album_id,
@@ -613,6 +625,7 @@ def get_index_status(album_id: str):
         "album_id": album_id,
         "status": status,
         "photos": photo_count,
+        "processed_photos": row["processed_photo_count"] if row and "processed_photo_count" in row.keys() else (photo_count if status == "ready" else 0),
         "faces": face_count,
         "indexed_at": row["indexed_at"] if row else None,
         "detector": row["detector_name"] if row else None,
