@@ -1,0 +1,27 @@
+﻿# Python
+**/venv/
+**/__pycache__/
+**/*.pyc
+.pytest_cache/
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+
+# Local database and uploaded photos
+backend/database/*.db
+backend/storage/
+
+# Temporary files
+*.log
+.DS_Store
+
+# SCRFD export source files (ONNX models are tracked separately)
+backend/tools/pytorch-scrfd/
+backend/models/detectors/*.zip
+backend/models/detectors/*/model.pth

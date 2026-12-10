@@ -1,0 +1,434 @@
+﻿import { useEffect, useMemo, useRef, useState } from "react";
+import axios from "axios";
+import {
+  LayoutDashboard, Images, Search, Settings, Plus, Upload,
+  Camera, ChevronRight, Menu, X, FolderOpen, Image as ImageIcon,
+  ScanFace, SlidersHorizontal, Sparkles, Trash2, ArrowUpRight,
+  CheckCircle2, Clock3, ShieldCheck, SearchCheck, Users,
+  MoreHorizontal, CloudUpload, ArrowLeft, RefreshCw
+} from "lucide-react";
+import "./App.css";
+
+const API_BASE = "http://127.0.0.1:8000";
+const api = axios.create({ baseURL: API_BASE });
+const albumColors = ["violet", "blue", "orange", "green"];
+
+function normalizePhoto(photo) {
+  return { ...photo, url: photo.url.startsWith("http") ? photo.url : `${API_BASE}${photo.url}` };
+}
+
+function App() {
+  const [page, setPage] = useState("overview");
+  const [albums, setAlbums] = useState([]);
+  const [selectedAlbum, setSelectedAlbum] = useState(null);
+  const [showCreate, setShowCreate] = useState(false);
+  const [albumName, setAlbumName] = useState("");
+  const [albumDescription, setAlbumDescription] = useState("");
+  const [photos, setPhotos] = useState({});
+  const [loadingAlbums, setLoadingAlbums] = useState(true);
+  const [reference, setReference] = useState(null);
+  const [searchAlbum, setSearchAlbum] = useState("");
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [notice, setNotice] = useState("");
+  const [detector, setDetector] = useState("scrfd_10g_kps");
+  const [recognizer, setRecognizer] = useState("arcface_r50");
+  const [searching, setSearching] = useState(false);
+  const uploadRef = useRef(null);
+  const referenceRef = useRef(null);
+
+  const totalPhotos = useMemo(
+    () => Object.values(photos).reduce((sum, list) => sum + list.length, 0),
+    [photos]
+  );
+
+  useEffect(() => {
+    let active = true;
+
+    async function loadWorkspace() {
+      try {
+        const response = await api.get("/api/albums");
+        const loadedAlbums = response.data.map((album, index) => ({
+          ...album,
+          color: albumColors[index % albumColors.length],
+        }));
+
+        const photoResults = await Promise.all(
+          loadedAlbums.map(async album => {
+            const result = await api.get(`/api/albums/${album.id}/photos`);
+            return [album.id, result.data.map(normalizePhoto)];
+          })
+        );
+
+        if (!active) return;
+
+        setAlbums(loadedAlbums);
+        setPhotos(Object.fromEntries(photoResults));
+      } catch (error) {
+        if (active) {
+          notify(error.response?.data?.detail || "Could not load albums from the backend.");
+        }
+      } finally {
+        if (active) setLoadingAlbums(false);
+      }
+    }
+
+    loadWorkspace();
+
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  function notify(message) {
+    setNotice(message);
+    window.clearTimeout(window.__albumToast);
+    window.__albumToast = window.setTimeout(() => setNotice(""), 3500);
+  }
+
+  async function createAlbum(e) {
+    e.preventDefault();
+    if (!albumName.trim()) return;
+
+    try {
+      const form = new FormData();
+      form.append("name", albumName.trim());
+      form.append("description", albumDescription.trim());
+
+      const response = await api.post("/api/albums", form);
+      const album = {
+        ...response.data,
+        color: albumColors[albums.length % albumColors.length],
+      };
+
+      setAlbums(prev => [...prev, album]);
+      setPhotos(prev => ({ ...prev, [album.id]: [] }));
+      setAlbumName("");
+      setAlbumDescription("");
+      setShowCreate(false);
+      setSelectedAlbum(album);
+      setPage("album");
+      notify("Album created successfully.");
+    } catch (error) {
+      notify(error.response?.data?.detail || "Could not create album.");
+    }
+  }
+
+  async function addPhotos(files, albumId) {
+    if (!files?.length) return;
+
+    const valid = Array.from(files).filter(file => file.type.startsWith("image/"));
+    if (!valid.length) {
+      notify("Please select valid image files.");
+      return;
+    }
+
+    try {
+      const form = new FormData();
+      valid.forEach(file => form.append("files", file));
+
+      const response = await api.post(`/api/albums/${albumId}/photos`, form);
+      const additions = response.data.photos.map(normalizePhoto);
+
+      setPhotos(prev => ({
+        ...prev,
+        [albumId]: [...(prev[albumId] || []), ...additions],
+      }));
+
+      setAlbums(prev => prev.map(album =>
+        album.id === albumId
+          ? { ...album, photos: (album.photos || 0) + additions.length }
+          : album
+      ));
+
+      notify(`${additions.length} photo${additions.length === 1 ? "" : "s"} uploaded successfully.`);
+    } catch (error) {
+      notify(error.response?.data?.detail || "Photo upload failed.");
+    } finally {
+      if (uploadRef.current) uploadRef.current.value = "";
+    }
+  }
+
+  function openAlbum(album) {
+    setSelectedAlbum(album);
+    setPage("album");
+  }
+
+  async function removePhoto(albumId, photoId) {
+    try {
+      await api.delete(`/api/albums/${albumId}/photos/${photoId}`);
+
+      setPhotos(prev => ({
+        ...prev,
+        [albumId]: (prev[albumId] || []).filter(photo => photo.id !== photoId),
+      }));
+
+      setAlbums(prev => prev.map(album =>
+        album.id === albumId
+          ? { ...album, photos: Math.max(0, (album.photos || 0) - 1) }
+          : album
+      ));
+
+      notify("Photo deleted.");
+    } catch (error) {
+      notify(error.response?.data?.detail || "Could not delete photo.");
+    }
+  }
+
+  async function startSearch() {
+    if (!reference || !searchAlbum) {
+      notify("Choose an album and upload a reference face first.");
+      return;
+    }
+    setSearching(true);
+    await new Promise(resolve => setTimeout(resolve, 500));
+    setSearching(false);
+    notify("Search interface is ready. Backend search API integration is the next step.");
+  }
+
+  const navItems = [
+    { id: "overview", label: "Overview", icon: LayoutDashboard },
+    { id: "albums", label: "My Albums", icon: Images },
+    { id: "search", label: "Face Search", icon: ScanFace },
+  ];
+
+  return (
+    <div className="app-shell">
+      <aside className={`sidebar ${menuOpen ? "sidebar-open" : ""}`}>
+        <div className="brand">
+          <div className="brand-icon"><Images size={22} /></div>
+          <span>album<span className="brand-dot">.</span></span>
+          <button className="mobile-close" onClick={() => setMenuOpen(false)}><X size={19}/></button>
+        </div>
+
+        <div className="workspace-label">WORKSPACE</div>
+        <nav className="nav-list">
+          {navItems.map(item => (
+            <button key={item.id}
+              className={`nav-item ${page === item.id || (page === "album" && item.id === "albums") ? "active" : ""}`}
+              onClick={() => { setPage(item.id); setMenuOpen(false); }}>
+              <item.icon size={19} strokeWidth={1.8}/>
+              <span>{item.label}</span>
+              {item.id === "albums" && <span className="nav-count">{albums.length}</span>}
+            </button>
+          ))}
+        </nav>
+
+        <div className="sidebar-divider"/>
+        <div className="workspace-label">PREFERENCES</div>
+        <button className={`nav-item ${page === "settings" ? "active" : ""}`}
+          onClick={() => { setPage("settings"); setMenuOpen(false); }}>
+          <Settings size={19} strokeWidth={1.8}/><span>Settings</span>
+        </button>
+
+        <div className="sidebar-bottom">
+          <div className="storage-card">
+            <div className="storage-icon"><ShieldCheck size={18}/></div>
+            <div className="storage-title">Privacy first</div>
+            <p>Face processing is designed to happen on demand.</p>
+            <div className="storage-status"><span/> Local workspace</div>
+          </div>
+          <div className="profile">
+            <div className="avatar">A</div>
+            <div className="profile-info"><strong>My Workspace</strong><span>Personal account</span></div>
+            <MoreHorizontal size={19} className="muted-icon"/>
+          </div>
+        </div>
+      </aside>
+
+      {menuOpen && <div className="mobile-overlay" onClick={() => setMenuOpen(false)}/>}
+
+      <main className="main-area">
+        <header className="topbar">
+          <div className="topbar-left">
+            <button className="mobile-menu" onClick={() => setMenuOpen(true)}><Menu size={21}/></button>
+            <div className="breadcrumb">Workspace <ChevronRight size={14}/> <strong>{page === "album" ? selectedAlbum?.name : page === "overview" ? "Overview" : page === "albums" ? "My Albums" : page === "search" ? "Face Search" : "Settings"}</strong></div>
+          </div>
+          <div className="topbar-right">
+            <div className="system-status"><span/> System ready</div>
+            <div className="top-avatar">A</div>
+          </div>
+        </header>
+
+        <div className="page-content">
+          {page === "overview" && (
+            <>
+              <section className="welcome-row">
+                <div>
+                  <div className="eyebrow"><Sparkles size={14}/> YOUR PERSONAL PHOTO SPACE</div>
+                  <h1>Your memories,<br/><span>beautifully organized.</span></h1>
+                  <p className="welcome-copy">Keep your photos together. Find the people you're looking for.</p>
+                </div>
+                <div className="welcome-art">
+                  <div className="art-orbit orbit-one"/><div className="art-orbit orbit-two"/>
+                  <div className="art-center"><ScanFace size={46}/></div>
+                  <div className="art-chip chip-one"><Images size={17}/></div>
+                  <div className="art-chip chip-two"><Search size={17}/></div>
+                  <div className="art-chip chip-three"><Sparkles size={17}/></div>
+                </div>
+              </section>
+
+              <section className="stats-grid">
+                <div className="stat-card"><div className="stat-top"><span>Total albums</span><FolderOpen size={18}/></div><strong>{albums.length}</strong><small>Your photo collections</small></div>
+                <div className="stat-card"><div className="stat-top"><span>Photos added</span><Images size={18}/></div><strong>{totalPhotos}</strong><small>Stored in your workspace</small></div>
+                <div className="stat-card"><div className="stat-top"><span>Face searches</span><ScanFace size={18}/></div><strong>—</strong><small>Ready when you are</small></div>
+              </section>
+
+              <section className="section-block">
+                <div className="section-heading"><div><h2>Your albums</h2><p>Collections for every moment.</p></div><button className="text-button" onClick={() => setPage("albums")}>View all <ArrowUpRight size={16}/></button></div>
+                <AlbumGrid albums={albums.slice(0, 3)} photos={photos} onOpen={openAlbum} onCreate={() => setShowCreate(true)}/>
+              </section>
+
+              <section className="quick-search">
+                <div className="quick-search-icon"><ScanFace size={25}/></div>
+                <div className="quick-search-text"><h3>Looking for someone?</h3><p>Upload a reference photo and find matching faces across an album.</p></div>
+                <button className="primary-button" onClick={() => setPage("search")}>Start face search <ChevronRight size={17}/></button>
+              </section>
+            </>
+          )}
+
+          {page === "albums" && (
+            <>
+              <PageHeading eyebrow="YOUR COLLECTIONS" title="My albums" subtitle="All your photo collections, in one place."
+                action={<button className="primary-button" onClick={() => setShowCreate(true)}><Plus size={17}/> Create album</button>}/>
+              <AlbumGrid albums={albums} photos={photos} onOpen={openAlbum} onCreate={() => setShowCreate(true)}/>
+            </>
+          )}
+
+          {page === "album" && selectedAlbum && (
+            <>
+              <button className="back-button" onClick={() => setPage("albums")}><ArrowLeft size={16}/> Back to albums</button>
+              <PageHeading eyebrow="PHOTO COLLECTION" title={selectedAlbum.name} subtitle={selectedAlbum.description}
+                action={<button className="primary-button" onClick={() => uploadRef.current?.click()}><Upload size={17}/> Add photos</button>}/>
+              <input ref={uploadRef} type="file" accept="image/*" multiple hidden onChange={e => addPhotos(e.target.files, selectedAlbum.id)}/>
+              <div className="gallery-toolbar"><span>{(photos[selectedAlbum.id] || []).length} photos</span><button className="subtle-button" onClick={() => setPage("search")}><ScanFace size={16}/> Search this album</button></div>
+              {(photos[selectedAlbum.id] || []).length > 0 ? (
+                <div className="photo-grid">
+                  {(photos[selectedAlbum.id] || []).map(photo => (
+                    <div className="photo-card" key={photo.id}><img src={photo.url} alt={photo.name}/><div className="photo-overlay"><span>{photo.name}</span><button onClick={() => removePhoto(selectedAlbum.id, photo.id)} title="Remove photo"><Trash2 size={16}/></button></div></div>
+                  ))}
+                </div>
+              ) : (
+                <EmptyState icon={ImageIcon} title="This album is waiting for memories"
+                  description="Add photos to start building your collection."
+                  action={<button className="primary-button" onClick={() => uploadRef.current?.click()}><Upload size={17}/> Upload photos</button>}/>
+              )}
+            </>
+          )}
+
+          {page === "search" && (
+            <>
+              <PageHeading eyebrow="INTELLIGENT PHOTO DISCOVERY" title="Find a face." subtitle="Choose an album and upload a reference photo to search for matching faces."/>
+              <div className="search-layout">
+                <section className="search-panel">
+                  <div className="panel-heading"><div className="step-number">01</div><div><h3>Select an album</h3><p>Choose where you want to search.</p></div></div>
+                  <select className="album-select" value={searchAlbum} onChange={e => setSearchAlbum(e.target.value)}>
+                    <option value="">Choose an album...</option>
+                    {albums.map(a => <option key={a.id} value={a.id}>{a.name}</option>)}
+                  </select>
+                  <div className="panel-heading second-step"><div className="step-number">02</div><div><h3>Upload reference face</h3><p>Use a clear photo of the person.</p></div></div>
+                  <input ref={referenceRef} type="file" accept="image/*" hidden onChange={e => {
+                    const file = e.target.files?.[0];
+                    if (file) setReference({ file, url: URL.createObjectURL(file) });
+                  }}/>
+                  <button className={`reference-upload ${reference ? "has-reference" : ""}`} onClick={() => referenceRef.current?.click()}>
+                    {reference ? <><img src={reference.url} alt="Reference face"/><span className="reference-replace">Change photo</span></> :
+                      <><div className="upload-circle"><CloudUpload size={25}/></div><strong>Choose a reference photo</strong><span>Browse files from your device</span><small>JPG, PNG or WEBP</small></>}
+                  </button>
+                  <div className="privacy-note"><ShieldCheck size={17}/><span>Reference image is selected locally. Temporary processing will be handled by the backend when connected.</span></div>
+                  <button className="primary-button search-submit" disabled={searching} onClick={startSearch}>
+                    {searching ? <><RefreshCw size={17} className="spin"/> Preparing...</> : <><Search size={17}/> Search faces</>}
+                  </button>
+                </section>
+
+                <section className="search-info-panel">
+                  <div className="search-illustration"><div className="scan-frame"><div className="scan-face-icon"><ScanFace size={64}/></div><div className="scan-line"/></div><div className="scan-sparkle"><Sparkles size={19}/></div></div>
+                  <h3>Every face tells a story.</h3>
+                  <p>Search through your selected album to discover photos containing the person in your reference image.</p>
+                  <div className="feature-list">
+                    <div><CheckCircle2 size={17}/><span>Search on demand</span></div>
+                    <div><CheckCircle2 size={17}/><span>Original photos as results</span></div>
+                    <div><CheckCircle2 size={17}/><span>Temporary face processing</span></div>
+                  </div>
+                </section>
+              </div>
+              <div className="results-placeholder"><div className="results-icon"><SearchCheck size={22}/></div><div><strong>Search results will appear here</strong><p>Choose an album and reference image to get started.</p></div></div>
+            </>
+          )}
+
+          {page === "settings" && (
+            <>
+              <PageHeading eyebrow="CONFIGURATION" title="Settings" subtitle="Configure the face detection and recognition models independently."/>
+              <div className="settings-layout">
+                <section className="settings-card">
+                  <div className="settings-card-icon"><ScanFace size={21}/></div><h3>Face detector</h3><p>Choose the model responsible for locating faces in your photos.</p>
+                  <label>Detection model</label>
+                  <select className="album-select" value={detector} onChange={e => setDetector(e.target.value)}>
+                    <option value="scrfd_500m_kps">SCRFD 500M KPS</option>
+                    <option value="scrfd_1g">SCRFD 1G</option>
+                    <option value="scrfd_2.5g_kps">SCRFD 2.5G KPS</option>
+                    <option value="scrfd_10g_kps">SCRFD 10G KPS</option>
+                    <option value="scrfd_34g">SCRFD 34G</option>
+                  </select>
+                  <div className="model-note"><CheckCircle2 size={15}/> Downloaded and tested: SCRFD 10G KPS</div>
+                </section>
+                <section className="settings-card">
+                  <div className="settings-card-icon purple"><Sparkles size={21}/></div><h3>Face recognizer</h3><p>Choose the model responsible for comparing facial features.</p>
+                  <label>Recognition model</label>
+                  <select className="album-select" value={recognizer} onChange={e => setRecognizer(e.target.value)}>
+                    <option value="arcface_r50">ArcFace R50</option>
+                    <option value="arcface_r100">ArcFace R100</option>
+                    <option value="adaface_ir50">AdaFace IR50</option>
+                    <option value="adaface_ir101">AdaFace IR101</option>
+                    <option value="mobilefacenet">MobileFaceNet</option>
+                  </select>
+                  <div className="model-note pending"><Clock3 size={15}/> Recognition model integration pending</div>
+                </section>
+              </div>
+              <div className="settings-footer"><div><strong>Model preferences</strong><p>Selections are currently stored in this browser session.</p></div><button className="primary-button" onClick={() => notify("Selections saved for this session. Backend configuration integration is pending.")}>Save preferences</button></div>
+            </>
+          )}
+        </div>
+      </main>
+
+      {showCreate && (
+        <div className="modal-backdrop" onMouseDown={e => { if (e.target === e.currentTarget) setShowCreate(false); }}>
+          <form className="create-modal" onSubmit={createAlbum}>
+            <button type="button" className="modal-close" onClick={() => setShowCreate(false)}><X size={19}/></button>
+            <div className="modal-icon"><FolderOpen size={23}/></div>
+            <h2>Create a new album</h2><p>Give your collection a name and a little description.</p>
+            <label>Album name</label><input autoFocus value={albumName} onChange={e => setAlbumName(e.target.value)} placeholder="e.g. Birthday celebrations" required maxLength={60}/>
+            <label>Description <span>(optional)</span></label><textarea value={albumDescription} onChange={e => setAlbumDescription(e.target.value)} placeholder="What's this album about?" rows={3}/>
+            <div className="modal-actions"><button type="button" className="subtle-button" onClick={() => setShowCreate(false)}>Cancel</button><button className="primary-button" type="submit"><Plus size={16}/> Create album</button></div>
+          </form>
+        </div>
+      )}
+      {notice && <div className="toast"><CheckCircle2 size={18}/>{notice}</div>}
+    </div>
+  );
+}
+
+function PageHeading({ eyebrow, title, subtitle, action }) {
+  return <div className="page-heading"><div><div className="eyebrow">{eyebrow}</div><h1>{title}</h1><p>{subtitle}</p></div>{action}</div>;
+}
+
+function AlbumGrid({ albums, photos, onOpen, onCreate }) {
+  return <div className="album-grid">
+    {albums.map((album, index) => {
+      const cover = photos[album.id]?.[0]?.url;
+      return <button className="album-card" key={album.id} onClick={() => onOpen(album)}>
+        <div className={`album-cover ${album.color}`}>
+          {cover ? <img src={cover} alt=""/> : <div className="cover-placeholder"><Images size={37}/><span>{String(index + 1).padStart(2, "0")}</span></div>}
+          <span className="album-photo-count"><ImageIcon size={13}/>{photos[album.id]?.length || 0}</span>
+        </div>
+        <div className="album-card-info"><div><h3>{album.name}</h3><p>{album.description}</p></div><ChevronRight size={18}/></div>
+      </button>;
+    })}
+    <button className="new-album-card" onClick={onCreate}><div className="new-album-icon"><Plus size={24}/></div><strong>Create new album</strong><span>Start a new collection</span></button>
+  </div>;
+}
+
+function EmptyState({ icon: Icon, title, description, action }) {
+  return <div className="empty-state"><div className="empty-icon"><Icon size={30}/></div><h3>{title}</h3><p>{description}</p>{action}</div>;
+}
+
+export default App;

@@ -1,0 +1,228 @@
+﻿from __future__ import annotations
+
+import os
+from pathlib import Path
+
+import cv2
+import numpy as np
+import onnxruntime as ort
+
+from config import FACE_RECOGNIZER
+from model_registry import RECOGNIZER_REGISTRY
+
+
+_DLL_HANDLES = []
+
+# Standard five-point 112x112 face alignment template.
+REFERENCE_LANDMARKS = np.array(
+    [
+        [38.2946, 51.6963],
+        [73.5318, 51.5014],
+        [56.0252, 71.7366],
+        [41.5493, 92.3655],
+        [70.7299, 92.2041],
+    ],
+    dtype=np.float32,
+)
+
+
+class FaceRecognizer:
+    INPUT_SIZE = (112, 112)
+    EMBEDDING_SIZE = 512
+
+    def __init__(self, model_name: str | None = None, model_path=None):
+        self.model_name = model_name or FACE_RECOGNIZER
+
+        if self.model_name not in RECOGNIZER_REGISTRY:
+            raise ValueError(
+                f"Unknown recognizer: {self.model_name}. "
+                f"Available: {list(RECOGNIZER_REGISTRY)}"
+            )
+
+        self.model_config = RECOGNIZER_REGISTRY[self.model_name]
+
+        self.model_path = Path(
+            model_path or (
+                Path(__file__).resolve().parents[1]
+                / "models"
+                / "recognizers"
+                / self.model_config["file"]
+            )
+        )
+
+        if not self.model_path.is_file():
+            raise FileNotFoundError(
+                f"Recognizer model not found: {self.model_path}"
+            )
+
+        self._register_cuda_dlls()
+
+        options = ort.SessionOptions()
+        options.graph_optimization_level = (
+            ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        )
+
+        self.session = ort.InferenceSession(
+            str(self.model_path),
+            sess_options=options,
+            providers=[
+                "CUDAExecutionProvider",
+                "CPUExecutionProvider",
+            ],
+        )
+
+        inputs = self.session.get_inputs()
+        outputs = self.session.get_outputs()
+
+        if len(inputs) != 1 or len(outputs) != 1:
+            raise RuntimeError(
+                "Expected one input and one output for the recognizer."
+            )
+
+        self.input_name = inputs[0].name
+        self.output_name = outputs[0].name
+
+        input_shape = inputs[0].shape
+
+        if len(input_shape) != 4:
+            raise RuntimeError(
+                f"Expected NCHW input, received: {input_shape}"
+            )
+
+        if input_shape[1:] != [3, 112, 112]:
+            raise RuntimeError(
+                f"Unsupported recognizer input shape: {input_shape}"
+            )
+
+        print("Face recognizer loaded.")
+        print(f"Selected model: {self.model_name}")
+        print(f"Model file: {self.model_path.name}")
+        print(f"Input shape: {input_shape}")
+        print(f"Output shape: {outputs[0].shape}")
+        print(f"Providers: {self.session.get_providers()}")
+
+    @staticmethod
+    def _register_cuda_dlls():
+        import torch
+
+        torch_lib = Path(torch.__file__).resolve().parent / "lib"
+
+        if torch_lib.is_dir():
+            handle = os.add_dll_directory(str(torch_lib))
+            _DLL_HANDLES.append(handle)
+
+    @staticmethod
+    def align_face(
+        image: np.ndarray,
+        landmarks: np.ndarray,
+    ) -> np.ndarray:
+        landmarks = np.asarray(landmarks, dtype=np.float32)
+
+        if landmarks.shape != (5, 2):
+            raise ValueError("Expected five facial landmarks with shape (5, 2).")
+
+        transform, _ = cv2.estimateAffinePartial2D(
+            landmarks,
+            REFERENCE_LANDMARKS,
+            method=cv2.LMEDS,
+        )
+
+        if transform is None:
+            raise ValueError("Face alignment failed.")
+
+        return cv2.warpAffine(
+            image,
+            transform,
+            FaceRecognizer.INPUT_SIZE,
+            borderValue=(0, 0, 0),
+        )
+
+    @staticmethod
+    def crop_face(
+        image: np.ndarray,
+        bbox: tuple[float, float, float, float],
+    ) -> np.ndarray:
+        height, width = image.shape[:2]
+        x1, y1, x2, y2 = map(int, bbox)
+
+        x1 = max(0, min(x1, width - 1))
+        y1 = max(0, min(y1, height - 1))
+        x2 = max(x1 + 1, min(x2, width))
+        y2 = max(y1 + 1, min(y2, height))
+
+        crop = image[y1:y2, x1:x2]
+
+        if crop.size == 0:
+            raise ValueError("Face crop is empty.")
+
+        return cv2.resize(
+            crop,
+            FaceRecognizer.INPUT_SIZE,
+            interpolation=cv2.INTER_LINEAR,
+        )
+
+    def preprocess(self, face: np.ndarray) -> np.ndarray:
+        if face is None or not isinstance(face, np.ndarray):
+            raise ValueError("A valid face image is required.")
+
+        if face.ndim != 3 or face.shape[2] != 3:
+            raise ValueError("Expected a three-channel BGR face image.")
+
+        resized = cv2.resize(
+            face,
+            self.INPUT_SIZE,
+            interpolation=cv2.INTER_LINEAR,
+        )
+
+        rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
+
+        # Standard normalized 112x112 face-recognition input.
+        tensor = rgb.astype(np.float32)
+        tensor = (tensor - 127.5) / 127.5
+
+        tensor = np.transpose(tensor, (2, 0, 1))
+        return np.ascontiguousarray(tensor[None, ...])
+
+    def get_embedding(
+        self,
+        face: np.ndarray,
+        landmarks: np.ndarray | None = None,
+    ) -> np.ndarray:
+        if landmarks is not None:
+            face = self.align_face(face, landmarks)
+
+        tensor = self.preprocess(face)
+
+        output = self.session.run(
+            [self.output_name],
+            {self.input_name: tensor},
+        )[0]
+
+        embedding = np.asarray(output, dtype=np.float32).reshape(-1)
+
+        if embedding.shape != (self.EMBEDDING_SIZE,):
+            raise RuntimeError(
+                f"Expected 512-dimensional embedding, "
+                f"received {embedding.shape}."
+            )
+
+        if not np.all(np.isfinite(embedding)):
+            raise RuntimeError("Recognizer produced non-finite values.")
+
+        norm = np.linalg.norm(embedding)
+
+        if norm <= 1e-12:
+            raise RuntimeError("Recognizer produced a zero embedding.")
+
+        return embedding / norm
+
+    def get_embedding_from_detection(
+        self,
+        image: np.ndarray,
+        detection,
+    ) -> np.ndarray:
+        if detection.landmarks is not None:
+            return self.get_embedding(image, detection.landmarks)
+
+        face = self.crop_face(image, detection.bbox)
+        return self.get_embedding(face)
