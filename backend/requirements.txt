@@ -7,3 +7,4 @@ opencv-python>=4.9
 faiss-cpu>=1.8
 onnxruntime-gpu>=1.18
 python-dotenv>=1.0
+torch>=2.0
