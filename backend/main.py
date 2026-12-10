@@ -760,7 +760,10 @@ async def search_album(
                 "message": "No indexed faces in this album.",
             }
 
-        k = max(1, min(int(limit), 500, index.ntotal))
+        # Search every indexed face, not just the top 100/500 face vectors.
+        # A photo can otherwise be omitted when its best face ranks below the
+        # face-level limit, even though it is a valid photo-level match.
+        k = index.ntotal
         scores, ids = index.search(query, k)
         valid = [(int(face_id), float(score)) for face_id, score in zip(ids[0], scores[0]) if face_id >= 0]
         if not valid:
@@ -801,8 +804,6 @@ async def search_album(
 
         for row in face_rows:
             score = score_by_id.get(row["face_id"], -1.0)
-            if score < threshold:
-                continue
             photo = photos_by_id.get(row["photo_id"])
             if photo is None:
                 continue
@@ -816,16 +817,61 @@ async def search_album(
                     "face_confidence": row["confidence"],
                 }
 
-        matches = sorted(
+        ranked_photos = sorted(
             best_by_photo.values(),
             key=lambda item: item["similarity"],
             reverse=True,
         )
+        matches = [
+            item for item in ranked_photos if item["similarity"] >= threshold
+        ][:max(1, min(int(limit), 500))]
+
+        # Numerical-only diagnostics: no source images or face crops are returned.
+        with get_embedding_connection(paths["embedding_db"]) as connection:
+            indexed_photo_count = connection.execute(
+                "SELECT COUNT(DISTINCT photo_id) FROM face_embeddings"
+            ).fetchone()[0]
+            zero_face_rows = connection.execute("""
+                SELECT COUNT(*) FROM photos p
+                WHERE p.album_id = ?
+                  AND NOT EXISTS (
+                      SELECT 1 FROM face_embeddings e WHERE e.photo_id = p.id
+                  )
+            """, (album_id,)).fetchone()[0]
+
+        below_threshold = [
+            {
+                "photo_id": item["photo_id"],
+                "name": item["name"],
+                "similarity": item["similarity"],
+                "face_confidence": item["face_confidence"],
+                "reason": "below_similarity_threshold",
+            }
+            for item in ranked_photos
+            if item["similarity"] < threshold
+        ][:20]
+
         return {
             "album_id": album_id,
             "matches": matches,
             "similarity_threshold": threshold,
-            "note": "Threshold is provisional (55%) and should be validated on representative photos.",
+            "diagnostics": {
+                "reference_faces_detected": len(detections),
+                "selected_reference_face": {
+                    "bbox": [float(value) for value in target.bbox],
+                    "detector_confidence": float(target.confidence),
+                    "landmarks_available": target.landmarks is not None,
+                },
+                "indexed_face_count": int(index.ntotal),
+                "photos_with_indexed_faces": int(indexed_photo_count),
+                "photos_with_no_detected_faces": int(zero_face_rows),
+                "photos_scored": len(ranked_photos),
+                "photos_above_threshold": len([
+                    item for item in ranked_photos if item["similarity"] >= threshold
+                ]),
+                "top_below_threshold": below_threshold,
+            },
+            "note": "Diagnostics contain numerical metadata only. Similarities are cosine scores; threshold is provisional.",
         }
     finally:
         detector = None
