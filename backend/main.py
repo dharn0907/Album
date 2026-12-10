@@ -769,33 +769,24 @@ async def search_album(
         if not valid:
             return {"album_id": album_id, "matches": []}
 
-        face_ids = [face_id for face_id, _ in valid]
         score_by_id = dict(valid)
-        placeholders = ",".join("?" for _ in face_ids)
 
+        # Read the album's face rows in one query. Avoid SQLite's bound-variable
+        # limit, which can be exceeded for albums containing many detected faces.
         with get_embedding_connection(paths["embedding_db"]) as connection:
-            face_rows = connection.execute(
-                f"""
+            face_rows = connection.execute("""
                 SELECT id AS face_id, photo_id, confidence
                 FROM face_embeddings
-                WHERE id IN ({placeholders})
-                """,
-                face_ids,
-            ).fetchall()
+            """).fetchall()
 
-        photo_ids = list({row["photo_id"] for row in face_rows})
-        if not photo_ids:
-            return {"album_id": album_id, "matches": []}
-
-        photo_placeholders = ",".join("?" for _ in photo_ids)
         with get_connection() as connection:
             photo_rows = connection.execute(
-                f"""
+                """
                 SELECT id, filename, original_name
                 FROM photos
-                WHERE album_id = ? AND id IN ({photo_placeholders})
+                WHERE album_id = ?
                 """,
-                [album_id, *photo_ids],
+                (album_id,),
             ).fetchall()
 
         photos_by_id = {row["id"]: row for row in photo_rows}
