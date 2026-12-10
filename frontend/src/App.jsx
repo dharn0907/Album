@@ -156,6 +156,35 @@ function App() {
     setPage("album");
   }
 
+  async function deleteAlbum(album) {
+    const confirmed = window.confirm(
+      `Permanently delete "${album.name}" and ALL its data? This removes uploaded photos, face embeddings, the FAISS index, and database records. This cannot be undone and no backup will be kept.`
+    );
+    if (!confirmed) return;
+
+    try {
+      await api.delete(`/api/albums/${album.id}`);
+      setAlbums(prev => prev.filter(item => item.id !== album.id));
+      setPhotos(prev => {
+        const next = { ...prev };
+        delete next[album.id];
+        return next;
+      });
+      if (searchAlbum === album.id) {
+        setSearchAlbum("");
+        setIndexStatus(null);
+        setSearchResults([]);
+      }
+      if (selectedAlbum?.id === album.id) {
+        setSelectedAlbum(null);
+        setPage("albums");
+      }
+      notify(`Album "${album.name}" and all its data were permanently deleted.`);
+    } catch (error) {
+      notify(error.response?.data?.detail || "Could not delete album.");
+    }
+  }
+
   async function removePhoto(albumId, photoId) {
     try {
       await api.delete(`/api/albums/${albumId}/photos/${photoId}`);
@@ -341,7 +370,7 @@ function App() {
             <>
               <button className="back-button" onClick={() => setPage("albums")}><ArrowLeft size={16}/> Back to albums</button>
               <PageHeading eyebrow="PHOTO COLLECTION" title={selectedAlbum.name} subtitle={selectedAlbum.description}
-                action={<button className="primary-button" onClick={() => uploadRef.current?.click()}><Upload size={17}/> Add photos</button>}/>
+                action={<div className="album-heading-actions"><button className="delete-album-button" onClick={() => deleteAlbum(selectedAlbum)}><Trash2 size={16}/> Delete album</button><button className="primary-button" onClick={() => uploadRef.current?.click()}><Upload size={17}/> Add photos</button></div>}/>
               <input ref={uploadRef} type="file" accept="image/*" multiple hidden onChange={e => addPhotos(e.target.files, selectedAlbum.id)}/>
               <div className="gallery-toolbar"><span>{(photos[selectedAlbum.id] || []).length} photos</span><button className="subtle-button" onClick={() => setPage("search")}><ScanFace size={16}/> Search this album</button></div>
               {(photos[selectedAlbum.id] || []).length > 0 ? (
