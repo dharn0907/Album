@@ -42,6 +42,9 @@ def download(url: str, expected_sha256: str | None = None) -> bytes:
     return data
 
 def extract_model(pack_name: str, member: str, destination: Path) -> None:
+    if destination.is_file() and destination.stat().st_size > 1024:
+        print(f"Already present: {destination.name}")
+        return
     url = f"{INSIGHTFACE_RELEASE}/{pack_name}"
     print(f"Downloading {pack_name}...")
     archive = download(url, PACKS[pack_name])
