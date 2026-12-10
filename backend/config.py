@@ -15,7 +15,7 @@ DETECTION_THRESHOLD = 0.60
 INPUT_SIZE = (640, 640)
 
 # Recognition/search
-SIMILARITY_THRESHOLD = 0.40  # Temporary; must be calibrated.
+SIMILARITY_THRESHOLD = 0.55  # Provisional threshold; validate with representative positive/negative pairs.
 USE_FAISS = True
 FAISS_INDEX_TYPE = "IndexFlatIP"
 NORMALIZE_EMBEDDINGS = True
