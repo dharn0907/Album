@@ -408,9 +408,13 @@ async def search_album(album_id: str, reference: UploadFile = File(...), limit: 
                 WHERE f.id IN ({placeholders}) AND f.album_id=?
             """, (*face_ids, album_id)).fetchall()
         score_by_id = {int(fid): float(score) for fid, score in zip(ids[0], scores[0]) if fid >= 0}
+        threshold = float(SIMILARITY_THRESHOLD)
         best_by_photo = {}
         for row in rows:
             score = score_by_id.get(row["face_id"], -1.0)
+            # Reject individual face matches below the calibrated provisional threshold.
+            if score < threshold:
+                continue
             current = best_by_photo.get(row["photo_id"])
             if current is None or score > current["similarity"]:
                 best_by_photo[row["photo_id"]] = {
@@ -419,10 +423,9 @@ async def search_album(album_id: str, reference: UploadFile = File(...), limit: 
                     "similarity": score, "face_confidence": row["confidence"],
                 }
         matches = sorted(best_by_photo.values(), key=lambda item: item["similarity"], reverse=True)
-        threshold = float(SIMILARITY_THRESHOLD)
         return {"album_id": album_id, "matches": matches,
                 "similarity_threshold": threshold,
-                "note": "Similarity threshold is provisional and must be calibrated on representative photos."}
+                "note": "Threshold is provisional (55%) and should be validated on representative photos."}
     finally:
         detector = None
         recognizer = None
