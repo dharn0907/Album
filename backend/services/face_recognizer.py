@@ -174,10 +174,11 @@ class FaceRecognizer:
             interpolation=cv2.INTER_LINEAR,
         )
 
-        rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
+        # AdaFace ONNX exports from yakhyo/adaface-onnx use BGR input;
+        # InsightFace ArcFace and MobileFaceNet exports use RGB input.
+        model_input = resized if self.model_config["family"] == "adaface" else cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
 
-        # Standard normalized 112x112 face-recognition input.
-        tensor = rgb.astype(np.float32)
+        tensor = model_input.astype(np.float32)
         tensor = (tensor - 127.5) / 127.5
 
         tensor = np.transpose(tensor, (2, 0, 1))
