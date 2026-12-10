@@ -39,15 +39,15 @@ DB_PATH = DATABASE_DIR / "album.db"
 MAX_UPLOAD_SIZE = 25 * 1024 * 1024
 EMBEDDING_DIM = 512
 MODEL_PREFERENCES_PATH = DATABASE_DIR / "model_preferences.json"
-ACTIVE_FACE_DETECTOR = FACE_DETECTOR
-ACTIVE_FACE_RECOGNIZER = FACE_RECOGNIZER
+ACTIVE_FACE_DETECTOR = ACTIVE_FACE_DETECTOR
+ACTIVE_FACE_RECOGNIZER = ACTIVE_FACE_RECOGNIZER
 if MODEL_PREFERENCES_PATH.is_file():
     try:
         saved_preferences = json.loads(MODEL_PREFERENCES_PATH.read_text(encoding="utf-8"))
         if saved_preferences.get("detector") in DETECTOR_REGISTRY:
-            ACTIVE_FACE_DETECTOR = saved_preferences["detector"]
+            ACTIVE_ACTIVE_FACE_DETECTOR = saved_preferences["detector"]
         if saved_preferences.get("recognizer") in RECOGNIZER_REGISTRY:
-            ACTIVE_FACE_RECOGNIZER = saved_preferences["recognizer"]
+            ACTIVE_ACTIVE_FACE_RECOGNIZER = saved_preferences["recognizer"]
     except (OSError, ValueError):
         pass
 
@@ -303,8 +303,8 @@ def build_album_index(album_id: str):
     detector = recognizer = None
     inserted = 0
     try:
-        detector = SCRFDDetector(model_name=ACTIVE_FACE_DETECTOR)
-        recognizer = FaceRecognizer(model_name=ACTIVE_FACE_RECOGNIZER)
+        detector = SCRFDDetector(model_name=ACTIVE_ACTIVE_FACE_DETECTOR)
+        recognizer = FaceRecognizer(model_name=ACTIVE_ACTIVE_FACE_RECOGNIZER)
 
         with get_embedding_connection(paths["embedding_db"]) as connection:
             connection.execute("DELETE FROM face_embeddings")
@@ -321,7 +321,7 @@ def build_album_index(album_id: str):
                     processed_photo_count=0,
                     detector_name=excluded.detector_name,
                     recognizer_name=excluded.recognizer_name, indexed_at=NULL
-            """, (album_id, len(photos), FACE_DETECTOR, FACE_RECOGNIZER))
+            """, (album_id, len(photos), ACTIVE_FACE_DETECTOR, ACTIVE_FACE_RECOGNIZER))
 
         processed_photos = 0
         for photo in photos:
@@ -336,8 +336,8 @@ def build_album_index(album_id: str):
                     embedding.astype(np.float32).tobytes(),
                     str([float(value) for value in detection.bbox]),
                     float(detection.confidence),
-                    FACE_DETECTOR,
-                    FACE_RECOGNIZER,
+                    ACTIVE_FACE_DETECTOR,
+                    ACTIVE_FACE_RECOGNIZER,
                 ))
             if rows:
                 with get_embedding_connection(paths["embedding_db"]) as connection:
@@ -395,7 +395,7 @@ def build_album_index(album_id: str):
                     detector_name=excluded.detector_name,
                     recognizer_name=excluded.recognizer_name,
                     indexed_at=CURRENT_TIMESTAMP
-            """, (album_id, inserted, len(photos), processed_photos, FACE_DETECTOR, FACE_RECOGNIZER))
+            """, (album_id, inserted, len(photos), processed_photos, ACTIVE_FACE_DETECTOR, ACTIVE_FACE_RECOGNIZER))
 
         return {
             "album_id": album_id,
@@ -427,8 +427,8 @@ def get_model_preferences():
     detector_dir = BASE_DIR / "models" / "detectors"
     recognizer_dir = BASE_DIR / "models" / "recognizers"
     return {
-        "detector": ACTIVE_FACE_DETECTOR,
-        "recognizer": ACTIVE_FACE_RECOGNIZER,
+        "detector": ACTIVE_ACTIVE_FACE_DETECTOR,
+        "recognizer": ACTIVE_ACTIVE_FACE_RECOGNIZER,
         "detectors": [
             {"id": key, "label": key.replace("_", " ").upper(), "installed": (detector_dir / value["file"]).is_file()}
             for key, value in DETECTOR_REGISTRY.items()
@@ -442,7 +442,7 @@ def get_model_preferences():
 
 @app.post("/api/models/preferences")
 def save_model_preferences(payload: dict):
-    global ACTIVE_FACE_DETECTOR, ACTIVE_FACE_RECOGNIZER
+    global ACTIVE_ACTIVE_FACE_DETECTOR, ACTIVE_ACTIVE_FACE_RECOGNIZER
     detector_name = payload.get("detector")
     recognizer_name = payload.get("recognizer")
     if detector_name not in DETECTOR_REGISTRY or recognizer_name not in RECOGNIZER_REGISTRY:
@@ -456,13 +456,13 @@ def save_model_preferences(payload: dict):
         running = connection.execute("SELECT COUNT(*) AS count FROM album_index_state WHERE status='indexing'").fetchone()["count"]
     if running:
         raise HTTPException(409, "Wait for album indexing to finish before changing models.")
-    ACTIVE_FACE_DETECTOR = detector_name
-    ACTIVE_FACE_RECOGNIZER = recognizer_name
+    ACTIVE_ACTIVE_FACE_DETECTOR = detector_name
+    ACTIVE_ACTIVE_FACE_RECOGNIZER = recognizer_name
     MODEL_PREFERENCES_PATH.write_text(
         json.dumps({"detector": detector_name, "recognizer": recognizer_name}, indent=2),
         encoding="utf-8",
     )
-    return {"status": "saved", "detector": ACTIVE_FACE_DETECTOR, "recognizer": ACTIVE_FACE_RECOGNIZER,
+    return {"status": "saved", "detector": ACTIVE_ACTIVE_FACE_DETECTOR, "recognizer": ACTIVE_ACTIVE_FACE_RECOGNIZER,
             "message": "Preferences saved. Re-index albums before searching with the new models."}
 
 
@@ -723,7 +723,7 @@ async def search_album(
         raise HTTPException(404, "Album not found.")
     if not state or state["status"] != "ready":
         raise HTTPException(409, "Album index is stale. Re-index the album before searching.")
-    if state["detector_name"] != FACE_DETECTOR or state["recognizer_name"] != FACE_RECOGNIZER:
+    if state["detector_name"] != ACTIVE_FACE_DETECTOR or state["recognizer_name"] != ACTIVE_FACE_RECOGNIZER:
         raise HTTPException(409, "The selected face models differ from the index. Re-index this album.")
 
     contents = await reference.read()
@@ -735,8 +735,8 @@ async def search_album(
 
     detector = recognizer = index = None
     try:
-        detector = SCRFDDetector(model_name=ACTIVE_FACE_DETECTOR)
-        recognizer = FaceRecognizer(model_name=ACTIVE_FACE_RECOGNIZER)
+        detector = SCRFDDetector(model_name=ACTIVE_ACTIVE_FACE_DETECTOR)
+        recognizer = FaceRecognizer(model_name=ACTIVE_ACTIVE_FACE_RECOGNIZER)
         detections = detector.detect(image)
         if not detections:
             raise HTTPException(422, "No face was detected in the reference image.")
