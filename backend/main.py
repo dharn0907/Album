@@ -165,32 +165,29 @@ def build_album_index(album_id: str):
                     """, rows)
                 inserted += len(rows)
 
+        base = faiss.IndexFlatIP(EMBEDDING_DIM)
+        index = faiss.IndexIDMap2(base)
+        temp_path = index_file(album_id).with_suffix(".faiss.tmp")
         with get_connection() as connection:
-            records = connection.execute(
+            cursor = connection.execute(
                 "SELECT id, embedding FROM face_embeddings WHERE album_id=? ORDER BY id",
                 (album_id,),
-            ).fetchall()
-
-        if records:
-            vectors = np.vstack([
-                np.frombuffer(row["embedding"], dtype=np.float32).copy()
-                for row in records
-            ]).astype(np.float32)
-            faiss.normalize_L2(vectors)
-            base = faiss.IndexFlatIP(EMBEDDING_DIM)
-            index = faiss.IndexIDMap2(base)
-            ids = np.asarray([row["id"] for row in records], dtype=np.int64)
-            index.add_with_ids(vectors, ids)
-            temp_path = index_file(album_id).with_suffix(".faiss.tmp")
-            faiss.write_index(index, str(temp_path))
-            temp_path.replace(index_file(album_id))
-            del vectors, index, base, ids
-        else:
-            empty = faiss.IndexIDMap2(faiss.IndexFlatIP(EMBEDDING_DIM))
-            temp_path = index_file(album_id).with_suffix(".faiss.tmp")
-            faiss.write_index(empty, str(temp_path))
-            temp_path.replace(index_file(album_id))
-            del empty
+            )
+            while True:
+                batch = cursor.fetchmany(1024)
+                if not batch:
+                    break
+                vectors = np.vstack([
+                    np.frombuffer(row["embedding"], dtype=np.float32).copy()
+                    for row in batch
+                ]).astype(np.float32)
+                faiss.normalize_L2(vectors)
+                ids = np.asarray([row["id"] for row in batch], dtype=np.int64)
+                index.add_with_ids(vectors, ids)
+                del vectors, ids, batch
+        faiss.write_index(index, str(temp_path))
+        temp_path.replace(index_file(album_id))
+        del index, base
 
         with get_connection() as connection:
             connection.execute("""
