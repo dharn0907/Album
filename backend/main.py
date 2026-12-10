@@ -817,18 +817,13 @@ async def search_album(
             item for item in ranked_photos if item["similarity"] >= threshold
         ][:max(1, min(int(limit), 500))]
 
-        # Numerical-only diagnostics: no source images or face crops are returned.
-        with get_embedding_connection(paths["embedding_db"]) as connection:
-            indexed_photo_count = connection.execute(
-                "SELECT COUNT(DISTINCT photo_id) FROM face_embeddings"
-            ).fetchone()[0]
-            zero_face_rows = connection.execute("""
-                SELECT COUNT(*) FROM photos p
-                WHERE p.album_id = ?
-                  AND NOT EXISTS (
-                      SELECT 1 FROM face_embeddings e WHERE e.photo_id = p.id
-                  )
-            """, (album_id,)).fetchone()[0]
+        # Numerical-only diagnostics: photo metadata belongs to the central
+        # album database, not the per-album embeddings database.
+        indexed_photo_count = len({row["photo_id"] for row in face_rows})
+        photos_with_faces = {row["photo_id"] for row in face_rows}
+        zero_face_rows = sum(
+            1 for photo in photo_rows if photo["id"] not in photos_with_faces
+        )
 
         below_threshold = [
             {
