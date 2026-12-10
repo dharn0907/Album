@@ -446,19 +446,38 @@ def create_album(name: str = Form(...), description: str = Form("")):
 
 @app.delete("/api/albums/{album_id}")
 def delete_album(album_id: str):
+    """Permanently delete one album and every file/index/embedding owned by it.
+
+    No recycle bin, archive, or backup is created. Other albums are untouched.
+    """
     paths = album_paths(album_id, create=False)
+
     with get_connection() as connection:
         album = connection.execute(
             "SELECT id FROM albums WHERE id = ?", (album_id,)
         ).fetchone()
         if not album:
             raise HTTPException(404, "Album not found.")
+
+        # Clean up a legacy global embedding table if an older installation
+        # still has it. New installations keep embeddings in the album folder.
+        legacy_table = connection.execute("""
+            SELECT 1 FROM sqlite_master
+            WHERE type='table' AND name='face_embeddings'
+        """).fetchone()
+        if legacy_table:
+            connection.execute(
+                "DELETE FROM face_embeddings WHERE album_id = ?", (album_id,)
+            )
+
+        # Cascades remove the album's photo metadata and index-state rows.
         connection.execute("DELETE FROM albums WHERE id = ?", (album_id,))
 
+    # Permanently remove photos, per-album embeddings SQLite DB, and FAISS.
     if paths["root"].exists():
         shutil.rmtree(paths["root"])
 
-    # Remove legacy files left behind by the migration as well.
+    # Also remove any files left in pre-migration storage locations.
     old_photos = LEGACY_STORAGE_DIR / album_id
     old_index = LEGACY_INDEX_DIR / f"{album_id}.faiss"
     if old_photos.exists():
@@ -466,7 +485,11 @@ def delete_album(album_id: str):
     if old_index.exists():
         old_index.unlink()
 
-    return {"message": "Album deleted."}
+    return {
+        "message": "Album and all associated data permanently deleted.",
+        "deleted": ["photos", "embeddings", "faiss_index", "database_records"],
+        "backup_created": False,
+    }
 
 
 @app.get("/api/albums/{album_id}/photos")
