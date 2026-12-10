@@ -210,19 +210,26 @@ def migrate_existing_album_data():
     # Once every legacy embedding has been copied, remove the old global table.
     # The album-specific SQLite files now own the canonical embedding records.
     if legacy_embedding_table:
-        with get_connection() as connection:
-            legacy_count = connection.execute(
+        migration_verified = True
+        with get_connection() as catalog:
+            legacy_count = catalog.execute(
                 "SELECT COUNT(*) FROM face_embeddings"
             ).fetchone()[0]
-        migrated_count = 0
-        for album in albums:
-            paths = album_paths(album["id"])
-            initialize_embedding_database(paths["embedding_db"])
-            with get_embedding_connection(paths["embedding_db"]) as connection:
-                migrated_count += connection.execute(
-                    "SELECT COUNT(*) FROM face_embeddings"
+            for album in albums:
+                expected = catalog.execute(
+                    "SELECT COUNT(*) FROM face_embeddings WHERE album_id = ?",
+                    (album["id"],),
                 ).fetchone()[0]
-        if migrated_count >= legacy_count:
+                paths = album_paths(album["id"])
+                initialize_embedding_database(paths["embedding_db"])
+                with get_embedding_connection(paths["embedding_db"]) as target:
+                    actual = target.execute(
+                        "SELECT COUNT(*) FROM face_embeddings"
+                    ).fetchone()[0]
+                if actual < expected:
+                    migration_verified = False
+                    break
+        if migration_verified:
             with get_connection() as connection:
                 connection.execute("DROP TABLE IF EXISTS face_embeddings")
 
