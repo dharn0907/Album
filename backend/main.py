@@ -74,26 +74,6 @@ def initialize_database():
                 FOREIGN KEY(album_id) REFERENCES albums(id) ON DELETE CASCADE
             )
         """)
-        # Kept temporarily as a migration source for existing installations.
-        connection.execute("""
-            CREATE TABLE IF NOT EXISTS face_embeddings (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                album_id TEXT NOT NULL,
-                photo_id TEXT NOT NULL,
-                embedding BLOB NOT NULL,
-                bbox_json TEXT NOT NULL,
-                confidence REAL NOT NULL,
-                detector_name TEXT NOT NULL,
-                recognizer_name TEXT NOT NULL,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                FOREIGN KEY(album_id) REFERENCES albums(id) ON DELETE CASCADE,
-                FOREIGN KEY(photo_id) REFERENCES photos(id) ON DELETE CASCADE
-            )
-        """)
-        connection.execute("""
-            CREATE INDEX IF NOT EXISTS idx_face_embeddings_album
-            ON face_embeddings(album_id)
-        """)
         connection.execute("""
             CREATE TABLE IF NOT EXISTS album_index_state (
                 album_id TEXT PRIMARY KEY,
@@ -225,6 +205,25 @@ def migrate_existing_album_data():
                         )
                         for row in batch
                     ])
+
+    # Once every legacy embedding has been copied, remove the old global table.
+    # The album-specific SQLite files now own the canonical embedding records.
+    if legacy_embedding_table:
+        with get_connection() as connection:
+            legacy_count = connection.execute(
+                "SELECT COUNT(*) FROM face_embeddings"
+            ).fetchone()[0]
+        migrated_count = 0
+        for album in albums:
+            paths = album_paths(album["id"])
+            initialize_embedding_database(paths["embedding_db"])
+            with get_embedding_connection(paths["embedding_db"]) as connection:
+                migrated_count += connection.execute(
+                    "SELECT COUNT(*) FROM face_embeddings"
+                ).fetchone()[0]
+        if migrated_count >= legacy_count:
+            with get_connection() as connection:
+                connection.execute("DROP TABLE IF EXISTS face_embeddings")
 
 
 initialize_database()
