@@ -33,6 +33,9 @@ function App() {
   const [detector, setDetector] = useState("scrfd_10g_kps");
   const [recognizer, setRecognizer] = useState("arcface_r50");
   const [searching, setSearching] = useState(false);
+  const [indexing, setIndexing] = useState(false);
+  const [indexStatus, setIndexStatus] = useState(null);
+  const [searchResults, setSearchResults] = useState([]);
   const uploadRef = useRef(null);
   const referenceRef = useRef(null);
 
@@ -174,15 +177,55 @@ function App() {
     }
   }
 
+  async function refreshIndexStatus(albumId = searchAlbum) {
+    if (!albumId) { setIndexStatus(null); return; }
+    try {
+      const response = await api.get(`/api/albums/${albumId}/index-status`);
+      setIndexStatus(response.data);
+    } catch {
+      setIndexStatus(null);
+    }
+  }
+
+  async function runIndexing() {
+    if (!searchAlbum) { notify("Choose an album first."); return; }
+    setIndexing(true);
+    setSearchResults([]);
+    try {
+      const response = await api.post(`/api/albums/${searchAlbum}/index`);
+      setIndexStatus({ ...response.data, faces: response.data.faces_indexed, photos: response.data.photos_indexed });
+      notify(`Indexing complete: ${response.data.faces_indexed} faces from ${response.data.photos_indexed} photos.`);
+    } catch (error) {
+      notify(error.response?.data?.detail || "Album indexing failed.");
+      refreshIndexStatus();
+    } finally {
+      setIndexing(false);
+    }
+  }
+
   async function startSearch() {
     if (!reference || !searchAlbum) {
       notify("Choose an album and upload a reference face first.");
       return;
     }
     setSearching(true);
-    await new Promise(resolve => setTimeout(resolve, 500));
-    setSearching(false);
-    notify("Search interface is ready. Backend search API integration is the next step.");
+    setSearchResults([]);
+    try {
+      const form = new FormData();
+      form.append("reference", reference.file);
+      const response = await api.post(`/api/albums/${searchAlbum}/search`, form);
+      const matches = response.data.matches.map(match => ({
+        ...match,
+        url: match.url.startsWith("http") ? match.url : `${API_BASE}${match.url}`,
+      }));
+      setSearchResults(matches);
+      notify(`Found ${matches.length} matching photos.`);
+    } catch (error) {
+      notify(error.response?.data?.detail || "Face search failed.");
+      refreshIndexStatus();
+    } finally {
+      setSearching(false);
+    }
   }
 
   const navItems = [
@@ -321,10 +364,16 @@ function App() {
               <div className="search-layout">
                 <section className="search-panel">
                   <div className="panel-heading"><div className="step-number">01</div><div><h3>Select an album</h3><p>Choose where you want to search.</p></div></div>
-                  <select className="album-select" value={searchAlbum} onChange={e => setSearchAlbum(e.target.value)}>
+                  <select className="album-select" value={searchAlbum} onChange={e => { setSearchAlbum(e.target.value); setSearchResults([]); refreshIndexStatus(e.target.value); }}>
                     <option value="">Choose an album...</option>
                     {albums.map(a => <option key={a.id} value={a.id}>{a.name}</option>)}
                   </select>
+                  <div className="model-note" style={{ marginTop: 10 }}>
+                    {indexStatus?.status === "ready" ? `Indexed: ${indexStatus.faces ?? indexStatus.face_count ?? 0} faces` : `Index status: ${indexStatus?.status || "not indexed"}`}
+                  </div>
+                  <button className="subtle-button" style={{ marginTop: 10, width: "100%", justifyContent: "center" }} disabled={!searchAlbum || indexing} onClick={runIndexing}>
+                    {indexing ? <><RefreshCw size={16} className="spin"/> Indexing album...</> : <><ScanFace size={16}/> {indexStatus?.status === "ready" ? "Rebuild face index" : "Build initial face index"}</>}
+                  </button>
                   <div className="panel-heading second-step"><div className="step-number">02</div><div><h3>Upload reference face</h3><p>Use a clear photo of the person.</p></div></div>
                   <input ref={referenceRef} type="file" accept="image/*" hidden onChange={e => {
                     const file = e.target.files?.[0];
@@ -351,7 +400,18 @@ function App() {
                   </div>
                 </section>
               </div>
-              <div className="results-placeholder"><div className="results-icon"><SearchCheck size={22}/></div><div><strong>Search results will appear here</strong><p>Choose an album and reference image to get started.</p></div></div>
+              {searchResults.length ? (
+                <div className="photo-grid" style={{ marginTop: 24 }}>
+                  {searchResults.map(match => (
+                    <div className="photo-card" key={match.photo_id}>
+                      <img src={match.url} alt={match.name}/>
+                      <div className="photo-overlay"><span>{match.name} · {(match.similarity * 100).toFixed(1)}%</span></div>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div className="results-placeholder"><div className="results-icon"><SearchCheck size={22}/></div><div><strong>Search results will appear here</strong><p>Build the album index first, then upload a reference image to find matching photos.</p></div></div>
+              )}
             </>
           )}
 
