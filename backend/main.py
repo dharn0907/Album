@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import gc
 import io
+import re
 import shutil
 import sqlite3
 import uuid
@@ -20,17 +21,23 @@ from services.scrfd_detector import SCRFDDetector
 from services.face_recognizer import FaceRecognizer
 
 BASE_DIR = Path(__file__).resolve().parent
+
+# Central database stores only the album catalogue and photo metadata.
 DATABASE_DIR = BASE_DIR / "database"
-STORAGE_DIR = BASE_DIR / "storage" / "albums"
-INDEX_DIR = BASE_DIR / "storage" / "faiss"
-for folder in (DATABASE_DIR, STORAGE_DIR, INDEX_DIR):
+ALBUM_DATA_DIR = DATABASE_DIR / "albums"
+
+# Legacy locations are retained only for one-time migration and backward-safe cleanup.
+LEGACY_STORAGE_DIR = BASE_DIR / "storage" / "albums"
+LEGACY_INDEX_DIR = BASE_DIR / "storage" / "faiss"
+
+for folder in (DATABASE_DIR, ALBUM_DATA_DIR, LEGACY_STORAGE_DIR, LEGACY_INDEX_DIR):
     folder.mkdir(parents=True, exist_ok=True)
 
 DB_PATH = DATABASE_DIR / "album.db"
 MAX_UPLOAD_SIZE = 25 * 1024 * 1024
 EMBEDDING_DIM = 512
 
-app = FastAPI(title="Album Face Search API", version="2.0.0")
+app = FastAPI(title="Album Face Search API", version="2.1.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
@@ -51,26 +58,33 @@ def initialize_database():
     with get_connection() as connection:
         connection.execute("""
             CREATE TABLE IF NOT EXISTS albums (
-                id TEXT PRIMARY KEY, name TEXT NOT NULL,
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
                 description TEXT DEFAULT '',
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
         connection.execute("""
             CREATE TABLE IF NOT EXISTS photos (
-                id TEXT PRIMARY KEY, album_id TEXT NOT NULL,
-                filename TEXT NOT NULL, original_name TEXT NOT NULL,
+                id TEXT PRIMARY KEY,
+                album_id TEXT NOT NULL,
+                filename TEXT NOT NULL,
+                original_name TEXT NOT NULL,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 FOREIGN KEY(album_id) REFERENCES albums(id) ON DELETE CASCADE
             )
         """)
+        # Kept temporarily as a migration source for existing installations.
         connection.execute("""
             CREATE TABLE IF NOT EXISTS face_embeddings (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                album_id TEXT NOT NULL, photo_id TEXT NOT NULL,
-                embedding BLOB NOT NULL, bbox_json TEXT NOT NULL,
+                album_id TEXT NOT NULL,
+                photo_id TEXT NOT NULL,
+                embedding BLOB NOT NULL,
+                bbox_json TEXT NOT NULL,
                 confidence REAL NOT NULL,
-                detector_name TEXT NOT NULL, recognizer_name TEXT NOT NULL,
+                detector_name TEXT NOT NULL,
+                recognizer_name TEXT NOT NULL,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 FOREIGN KEY(album_id) REFERENCES albums(id) ON DELETE CASCADE,
                 FOREIGN KEY(photo_id) REFERENCES photos(id) ON DELETE CASCADE
@@ -82,24 +96,155 @@ def initialize_database():
         """)
         connection.execute("""
             CREATE TABLE IF NOT EXISTS album_index_state (
-                album_id TEXT PRIMARY KEY, status TEXT NOT NULL DEFAULT 'not_indexed',
+                album_id TEXT PRIMARY KEY,
+                status TEXT NOT NULL DEFAULT 'not_indexed',
                 face_count INTEGER NOT NULL DEFAULT 0,
                 photo_count INTEGER NOT NULL DEFAULT 0,
-                detector_name TEXT, recognizer_name TEXT,
+                detector_name TEXT,
+                recognizer_name TEXT,
                 indexed_at TIMESTAMP,
                 FOREIGN KEY(album_id) REFERENCES albums(id) ON DELETE CASCADE
             )
         """)
 
 
+def album_folder_name(album_id: str, album_name: str) -> str:
+    safe_name = re.sub(r"[^a-zA-Z0-9_-]+", "_", album_name.strip()).strip("_").lower()
+    safe_name = (safe_name or "album")[:40]
+    return f"{safe_name}_{album_id[:8]}"
+
+
+def album_paths(album_id: str, create: bool = True) -> dict[str, Path]:
+    with get_connection() as connection:
+        album = connection.execute(
+            "SELECT name FROM albums WHERE id = ?", (album_id,)
+        ).fetchone()
+    if not album:
+        raise HTTPException(404, "Album not found.")
+
+    root = ALBUM_DATA_DIR / album_folder_name(album_id, album["name"])
+    paths = {
+        "root": root,
+        "photos": root / "photos",
+        "embeddings": root / "embeddings",
+        "embedding_db": root / "embeddings" / "embeddings.sqlite3",
+        "faiss": root / "faiss",
+        "index": root / "faiss" / "index.faiss",
+    }
+    if create:
+        for key in ("photos", "embeddings", "faiss"):
+            paths[key].mkdir(parents=True, exist_ok=True)
+    return paths
+
+
+def get_embedding_connection(embedding_db_path: Path):
+    connection = sqlite3.connect(embedding_db_path)
+    connection.row_factory = sqlite3.Row
+    return connection
+
+
+def initialize_embedding_database(path: Path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with get_embedding_connection(path) as connection:
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS face_embeddings (
+                id INTEGER PRIMARY KEY,
+                photo_id TEXT NOT NULL,
+                embedding BLOB NOT NULL,
+                bbox_json TEXT NOT NULL,
+                confidence REAL NOT NULL,
+                detector_name TEXT NOT NULL,
+                recognizer_name TEXT NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS idx_album_face_photo
+            ON face_embeddings(photo_id)
+        """)
+
+
+def migrate_existing_album_data():
+    """Move existing album files and copy existing embeddings/indexes into album folders.
+
+    This migration is idempotent. The old SQLite embedding rows and old storage files
+    are intentionally retained as a safety copy; new requests use the per-album paths.
+    """
+    with get_connection() as connection:
+        albums = connection.execute("SELECT id, name FROM albums").fetchall()
+        legacy_embedding_table = connection.execute("""
+            SELECT 1 FROM sqlite_master
+            WHERE type='table' AND name='face_embeddings'
+        """).fetchone()
+
+    for album in albums:
+        album_id = album["id"]
+        paths = album_paths(album_id)
+
+        old_photos = LEGACY_STORAGE_DIR / album_id
+        if old_photos.is_dir():
+            for old_file in old_photos.iterdir():
+                if old_file.is_file():
+                    destination = paths["photos"] / old_file.name
+                    if not destination.exists():
+                        shutil.move(str(old_file), str(destination))
+            try:
+                old_photos.rmdir()
+            except OSError:
+                pass
+
+        old_index = LEGACY_INDEX_DIR / f"{album_id}.faiss"
+        if old_index.is_file() and not paths["index"].is_file():
+            shutil.copy2(old_index, paths["index"])
+
+        initialize_embedding_database(paths["embedding_db"])
+        if legacy_embedding_table:
+            with get_connection() as catalog, get_embedding_connection(paths["embedding_db"]) as target:
+                rows = catalog.execute("""
+                    SELECT id, photo_id, embedding, bbox_json, confidence,
+                           detector_name, recognizer_name, created_at
+                    FROM face_embeddings
+                    WHERE album_id = ?
+                    ORDER BY id
+                """, (album_id,))
+                while True:
+                    batch = rows.fetchmany(1000)
+                    if not batch:
+                        break
+                    target.executemany("""
+                        INSERT OR IGNORE INTO face_embeddings(
+                            id, photo_id, embedding, bbox_json, confidence,
+                            detector_name, recognizer_name, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """, [
+                        (
+                            row["id"], row["photo_id"], row["embedding"],
+                            row["bbox_json"], row["confidence"],
+                            row["detector_name"], row["recognizer_name"],
+                            row["created_at"],
+                        )
+                        for row in batch
+                    ])
+
+
 initialize_database()
-app.mount("/storage", StaticFiles(directory=str(STORAGE_DIR)), name="storage")
+migrate_existing_album_data()
+
+# The public URL points into the album's own folder under database/albums.
+app.mount("/storage", StaticFiles(directory=str(ALBUM_DATA_DIR)), name="storage")
+
+
+def photo_url(album_id: str, filename: str) -> str:
+    paths = album_paths(album_id, create=False)
+    return f"/storage/{paths['root'].name}/photos/{filename}"
 
 
 def album_response(row):
     return {
-        "id": row["id"], "name": row["name"],
-        "description": row["description"], "created_at": row["created_at"],
+        "id": row["id"],
+        "name": row["name"],
+        "description": row["description"],
+        "created_at": row["created_at"],
     }
 
 
@@ -113,38 +258,48 @@ def set_index_stale(album_id: str):
 
 
 def index_file(album_id: str) -> Path:
-    return INDEX_DIR / f"{album_id}.faiss"
+    return album_paths(album_id)["index"]
 
 
 def build_album_index(album_id: str):
+    paths = album_paths(album_id)
     with get_connection() as connection:
-        album = connection.execute("SELECT id FROM albums WHERE id=?", (album_id,)).fetchone()
+        album = connection.execute(
+            "SELECT id FROM albums WHERE id = ?", (album_id,)
+        ).fetchone()
         if not album:
             raise HTTPException(404, "Album not found.")
         photos = connection.execute(
-            "SELECT id, filename FROM photos WHERE album_id=? ORDER BY created_at",
+            "SELECT id, filename FROM photos WHERE album_id = ? ORDER BY created_at",
             (album_id,),
         ).fetchall()
 
+    initialize_embedding_database(paths["embedding_db"])
     detector = recognizer = None
     inserted = 0
     try:
         detector = SCRFDDetector()
         recognizer = FaceRecognizer()
+
+        with get_embedding_connection(paths["embedding_db"]) as connection:
+            connection.execute("DELETE FROM face_embeddings")
+
         with get_connection() as connection:
-            connection.execute("DELETE FROM face_embeddings WHERE album_id=?", (album_id,))
             connection.execute("""
-                INSERT INTO album_index_state(album_id,status,face_count,photo_count,
-                    detector_name,recognizer_name,indexed_at)
-                VALUES (?,'indexing',0,0,?,?,NULL)
-                ON CONFLICT(album_id) DO UPDATE SET status='indexing',
-                    face_count=0, photo_count=0, detector_name=excluded.detector_name,
+                INSERT INTO album_index_state(
+                    album_id, status, face_count, photo_count,
+                    detector_name, recognizer_name, indexed_at
+                )
+                VALUES (?, 'indexing', 0, 0, ?, ?, NULL)
+                ON CONFLICT(album_id) DO UPDATE SET
+                    status='indexing', face_count=0, photo_count=0,
+                    detector_name=excluded.detector_name,
                     recognizer_name=excluded.recognizer_name, indexed_at=NULL
             """, (album_id, FACE_DETECTOR, FACE_RECOGNIZER))
 
         for photo in photos:
-            path = STORAGE_DIR / album_id / photo["filename"]
-            image = cv2.imread(str(path))
+            image_path = paths["photos"] / photo["filename"]
+            image = cv2.imread(str(image_path))
             if image is None:
                 continue
             detections = detector.detect(image)
@@ -152,26 +307,30 @@ def build_album_index(album_id: str):
             for detection in detections:
                 embedding = recognizer.get_embedding_from_detection(image, detection)
                 rows.append((
-                    album_id, photo["id"], embedding.astype(np.float32).tobytes(),
-                    str([float(v) for v in detection.bbox]),
-                    float(detection.confidence), FACE_DETECTOR, FACE_RECOGNIZER,
+                    photo["id"],
+                    embedding.astype(np.float32).tobytes(),
+                    str([float(value) for value in detection.bbox]),
+                    float(detection.confidence),
+                    FACE_DETECTOR,
+                    FACE_RECOGNIZER,
                 ))
             if rows:
-                with get_connection() as connection:
+                with get_embedding_connection(paths["embedding_db"]) as connection:
                     connection.executemany("""
-                        INSERT INTO face_embeddings(album_id,photo_id,embedding,bbox_json,
-                            confidence,detector_name,recognizer_name)
-                        VALUES (?,?,?,?,?,?,?)
+                        INSERT INTO face_embeddings(
+                            photo_id, embedding, bbox_json, confidence,
+                            detector_name, recognizer_name
+                        ) VALUES (?, ?, ?, ?, ?, ?)
                     """, rows)
                 inserted += len(rows)
 
         base = faiss.IndexFlatIP(EMBEDDING_DIM)
         index = faiss.IndexIDMap2(base)
-        temp_path = index_file(album_id).with_suffix(".faiss.tmp")
-        with get_connection() as connection:
+        temp_path = paths["index"].with_suffix(".faiss.tmp")
+
+        with get_embedding_connection(paths["embedding_db"]) as connection:
             cursor = connection.execute(
-                "SELECT id, embedding FROM face_embeddings WHERE album_id=? ORDER BY id",
-                (album_id,),
+                "SELECT id, embedding FROM face_embeddings ORDER BY id"
             )
             while True:
                 batch = cursor.fetchmany(1024)
@@ -185,29 +344,42 @@ def build_album_index(album_id: str):
                 ids = np.asarray([row["id"] for row in batch], dtype=np.int64)
                 index.add_with_ids(vectors, ids)
                 del vectors, ids, batch
+
         faiss.write_index(index, str(temp_path))
-        temp_path.replace(index_file(album_id))
+        temp_path.replace(paths["index"])
         del index, base
 
         with get_connection() as connection:
             connection.execute("""
-                INSERT INTO album_index_state(album_id,status,face_count,photo_count,
-                    detector_name,recognizer_name,indexed_at)
-                VALUES (?,'ready',?,?,?, ?,CURRENT_TIMESTAMP)
-                ON CONFLICT(album_id) DO UPDATE SET status='ready',
-                    face_count=excluded.face_count, photo_count=excluded.photo_count,
+                INSERT INTO album_index_state(
+                    album_id, status, face_count, photo_count,
+                    detector_name, recognizer_name, indexed_at
+                )
+                VALUES (?, 'ready', ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(album_id) DO UPDATE SET
+                    status='ready', face_count=excluded.face_count,
+                    photo_count=excluded.photo_count,
                     detector_name=excluded.detector_name,
                     recognizer_name=excluded.recognizer_name,
                     indexed_at=CURRENT_TIMESTAMP
             """, (album_id, inserted, len(photos), FACE_DETECTOR, FACE_RECOGNIZER))
 
-        return {"album_id": album_id, "status": "ready",
-                "photos_indexed": len(photos), "faces_indexed": inserted}
+        return {
+            "album_id": album_id,
+            "status": "ready",
+            "photos_indexed": len(photos),
+            "faces_indexed": inserted,
+            "storage": {
+                "photos": str(paths["photos"]),
+                "embeddings": str(paths["embedding_db"]),
+                "faiss": str(paths["index"]),
+            },
+        }
     except Exception:
         with get_connection() as connection:
             connection.execute("""
-                INSERT INTO album_index_state(album_id,status)
-                VALUES (?,'failed')
+                INSERT INTO album_index_state(album_id, status)
+                VALUES (?, 'failed')
                 ON CONFLICT(album_id) DO UPDATE SET status='failed'
             """, (album_id,))
         raise
@@ -219,7 +391,12 @@ def build_album_index(album_id: str):
 
 @app.get("/api/health")
 def health():
-    return {"status": "ok", "service": "album-api", "indexing": "sqlite+faiss"}
+    return {
+        "status": "ok",
+        "service": "album-api",
+        "indexing": "per-album-sqlite+faiss",
+        "storage": str(ALBUM_DATA_DIR),
+    }
 
 
 @app.get("/api/albums")
@@ -227,8 +404,10 @@ def list_albums():
     with get_connection() as connection:
         rows = connection.execute("""
             SELECT a.*, COUNT(p.id) AS photo_count
-            FROM albums a LEFT JOIN photos p ON p.album_id=a.id
-            GROUP BY a.id ORDER BY a.created_at DESC
+            FROM albums a
+            LEFT JOIN photos p ON p.album_id = a.id
+            GROUP BY a.id
+            ORDER BY a.created_at DESC
         """).fetchall()
     return [{**album_response(row), "photos": row["photo_count"]} for row in rows]
 
@@ -240,92 +419,136 @@ def create_album(name: str = Form(...), description: str = Form("")):
         raise HTTPException(400, "Album name is required.")
     if len(name) > 60:
         raise HTTPException(400, "Album name must be 60 characters or fewer.")
+
     album_id = str(uuid.uuid4())
     with get_connection() as connection:
         connection.execute(
-            "INSERT INTO albums(id,name,description) VALUES(?,?,?)",
+            "INSERT INTO albums(id, name, description) VALUES (?, ?, ?)",
             (album_id, name, description.strip()),
         )
-    return {"id": album_id, "name": name, "description": description.strip(), "photos": 0}
+
+    paths = album_paths(album_id)
+    initialize_embedding_database(paths["embedding_db"])
+    return {
+        "id": album_id,
+        "name": name,
+        "description": description.strip(),
+        "photos": 0,
+    }
 
 
 @app.delete("/api/albums/{album_id}")
 def delete_album(album_id: str):
+    paths = album_paths(album_id, create=False)
     with get_connection() as connection:
-        album = connection.execute("SELECT id FROM albums WHERE id=?", (album_id,)).fetchone()
+        album = connection.execute(
+            "SELECT id FROM albums WHERE id = ?", (album_id,)
+        ).fetchone()
         if not album:
             raise HTTPException(404, "Album not found.")
-        connection.execute("DELETE FROM albums WHERE id=?", (album_id,))
-    folder = STORAGE_DIR / album_id
-    if folder.exists():
-        shutil.rmtree(folder)
-    path = index_file(album_id)
-    if path.exists():
-        path.unlink()
+        connection.execute("DELETE FROM albums WHERE id = ?", (album_id,))
+
+    if paths["root"].exists():
+        shutil.rmtree(paths["root"])
+
+    # Remove legacy files left behind by the migration as well.
+    old_photos = LEGACY_STORAGE_DIR / album_id
+    old_index = LEGACY_INDEX_DIR / f"{album_id}.faiss"
+    if old_photos.exists():
+        shutil.rmtree(old_photos)
+    if old_index.exists():
+        old_index.unlink()
+
     return {"message": "Album deleted."}
 
 
 @app.get("/api/albums/{album_id}/photos")
 def list_photos(album_id: str):
     with get_connection() as connection:
-        if not connection.execute("SELECT id FROM albums WHERE id=?", (album_id,)).fetchone():
+        if not connection.execute(
+            "SELECT id FROM albums WHERE id = ?", (album_id,)
+        ).fetchone():
             raise HTTPException(404, "Album not found.")
         rows = connection.execute(
-            "SELECT * FROM photos WHERE album_id=? ORDER BY created_at DESC", (album_id,)
+            "SELECT * FROM photos WHERE album_id = ? ORDER BY created_at DESC",
+            (album_id,),
         ).fetchall()
-    return [{"id": row["id"], "name": row["original_name"],
-             "url": f"/storage/{album_id}/{row['filename']}"} for row in rows]
+
+    return [
+        {
+            "id": row["id"],
+            "name": row["original_name"],
+            "url": photo_url(album_id, row["filename"]),
+        }
+        for row in rows
+    ]
 
 
 @app.post("/api/albums/{album_id}/photos")
 async def upload_photos(album_id: str, files: list[UploadFile] = File(...)):
-    with get_connection() as connection:
-        if not connection.execute("SELECT id FROM albums WHERE id=?", (album_id,)).fetchone():
-            raise HTTPException(404, "Album not found.")
-    folder = STORAGE_DIR / album_id
-    folder.mkdir(parents=True, exist_ok=True)
+    paths = album_paths(album_id)
     uploaded = []
+
     for upload in files:
         contents = await upload.read()
         if not contents:
             continue
         if len(contents) > MAX_UPLOAD_SIZE:
             raise HTTPException(413, f"{upload.filename} exceeds the 25 MB upload limit.")
+
         extension = Path(upload.filename or "").suffix.lower()
         if extension not in {".jpg", ".jpeg", ".png", ".webp", ".bmp"}:
             raise HTTPException(400, f"Unsupported image extension: {extension}")
+
         try:
             image = Image.open(io.BytesIO(contents))
             image.verify()
         except (UnidentifiedImageError, OSError):
             raise HTTPException(400, f"{upload.filename} is not a valid image.")
+
         photo_id = str(uuid.uuid4())
         filename = f"{photo_id}{extension}"
-        (folder / filename).write_bytes(contents)
+        (paths["photos"] / filename).write_bytes(contents)
+
         with get_connection() as connection:
             connection.execute(
-                "INSERT INTO photos(id,album_id,filename,original_name) VALUES(?,?,?,?)",
+                """
+                INSERT INTO photos(id, album_id, filename, original_name)
+                VALUES (?, ?, ?, ?)
+                """,
                 (photo_id, album_id, filename, upload.filename or filename),
             )
-        uploaded.append({"id": photo_id, "name": upload.filename or filename,
-                         "url": f"/storage/{album_id}/{filename}"})
+
+        uploaded.append({
+            "id": photo_id,
+            "name": upload.filename or filename,
+            "url": photo_url(album_id, filename),
+        })
+
     if uploaded:
         set_index_stale(album_id)
+
     return {"uploaded": len(uploaded), "photos": uploaded}
 
 
 @app.delete("/api/albums/{album_id}/photos/{photo_id}")
 def delete_photo(album_id: str, photo_id: str):
+    paths = album_paths(album_id)
     with get_connection() as connection:
         photo = connection.execute(
-            "SELECT filename FROM photos WHERE id=? AND album_id=?", (photo_id, album_id)
+            "SELECT filename FROM photos WHERE id = ? AND album_id = ?",
+            (photo_id, album_id),
         ).fetchone()
         if not photo:
             raise HTTPException(404, "Photo not found.")
-        connection.execute("DELETE FROM photos WHERE id=? AND album_id=?", (photo_id, album_id))
-    path = STORAGE_DIR / album_id / photo["filename"]
-    if path.exists():
-        path.unlink()
+        connection.execute(
+            "DELETE FROM photos WHERE id = ? AND album_id = ?",
+            (photo_id, album_id),
+        )
+
+    image_path = paths["photos"] / photo["filename"]
+    if image_path.exists():
+        image_path.unlink()
     set_index_stale(album_id)
     return {"message": "Photo deleted."}
 
@@ -337,43 +560,71 @@ def index_album(album_id: str):
 
 @app.get("/api/albums/{album_id}/index-status")
 def get_index_status(album_id: str):
+    paths = album_paths(album_id)
     with get_connection() as connection:
-        if not connection.execute("SELECT id FROM albums WHERE id=?", (album_id,)).fetchone():
-            raise HTTPException(404, "Album not found.")
         row = connection.execute(
-            "SELECT * FROM album_index_state WHERE album_id=?", (album_id,)
+            "SELECT * FROM album_index_state WHERE album_id = ?", (album_id,)
         ).fetchone()
         photo_count = connection.execute(
-            "SELECT COUNT(*) FROM photos WHERE album_id=?", (album_id,)
+            "SELECT COUNT(*) FROM photos WHERE album_id = ?", (album_id,)
         ).fetchone()[0]
+
+    initialize_embedding_database(paths["embedding_db"])
+    with get_embedding_connection(paths["embedding_db"]) as connection:
         face_count = connection.execute(
-            "SELECT COUNT(*) FROM face_embeddings WHERE album_id=?", (album_id,)
+            "SELECT COUNT(*) FROM face_embeddings"
         ).fetchone()[0]
+
     status = row["status"] if row else "not_indexed"
-    if status == "ready" and not index_file(album_id).is_file():
+    if status == "ready" and not paths["index"].is_file():
         status = "stale"
-    return {"album_id": album_id, "status": status, "photos": photo_count,
-            "faces": face_count, "indexed_at": row["indexed_at"] if row else None,
-            "detector": row["detector_name"] if row else None,
-            "recognizer": row["recognizer_name"] if row else None}
+
+    return {
+        "album_id": album_id,
+        "status": status,
+        "photos": photo_count,
+        "faces": face_count,
+        "indexed_at": row["indexed_at"] if row else None,
+        "detector": row["detector_name"] if row else None,
+        "recognizer": row["recognizer_name"] if row else None,
+        "storage": {
+            "album": str(paths["root"]),
+            "photos": str(paths["photos"]),
+            "embeddings": str(paths["embedding_db"]),
+            "faiss": str(paths["index"]),
+        },
+    }
 
 
 @app.post("/api/albums/{album_id}/search")
-async def search_album(album_id: str, reference: UploadFile = File(...), limit: int = 100):
-    if not index_file(album_id).is_file():
+async def search_album(
+    album_id: str,
+    reference: UploadFile = File(...),
+    limit: int = 100,
+):
+    paths = album_paths(album_id)
+    if not paths["index"].is_file():
         raise HTTPException(409, "This album has not been indexed. Run initial indexing first.")
+
     with get_connection() as connection:
-        album = connection.execute("SELECT id FROM albums WHERE id=?", (album_id,)).fetchone()
+        album = connection.execute(
+            "SELECT id FROM albums WHERE id = ?", (album_id,)
+        ).fetchone()
         state = connection.execute(
-            "SELECT status,detector_name,recognizer_name FROM album_index_state WHERE album_id=?",
+            """
+            SELECT status, detector_name, recognizer_name
+            FROM album_index_state WHERE album_id = ?
+            """,
             (album_id,),
         ).fetchone()
+
     if not album:
         raise HTTPException(404, "Album not found.")
     if not state or state["status"] != "ready":
         raise HTTPException(409, "Album index is stale. Re-index the album before searching.")
     if state["detector_name"] != FACE_DETECTOR or state["recognizer_name"] != FACE_RECOGNIZER:
         raise HTTPException(409, "The selected face models differ from the index. Re-index this album.")
+
     contents = await reference.read()
     if not contents or len(contents) > MAX_UPLOAD_SIZE:
         raise HTTPException(400, "Reference image is empty or exceeds 25 MB.")
@@ -388,44 +639,93 @@ async def search_album(album_id: str, reference: UploadFile = File(...), limit: 
         detections = detector.detect(image)
         if not detections:
             raise HTTPException(422, "No face was detected in the reference image.")
-        # Use the largest detected face as the search identity.
-        target = max(detections, key=lambda d: (d.bbox[2]-d.bbox[0]) * (d.bbox[3]-d.bbox[1]))
-        query = recognizer.get_embedding_from_detection(image, target).astype(np.float32).reshape(1, -1)
+
+        target = max(
+            detections,
+            key=lambda detection: (
+                (detection.bbox[2] - detection.bbox[0])
+                * (detection.bbox[3] - detection.bbox[1])
+            ),
+        )
+        query = recognizer.get_embedding_from_detection(image, target)
+        query = query.astype(np.float32).reshape(1, -1)
         faiss.normalize_L2(query)
-        index = faiss.read_index(str(index_file(album_id)))
+
+        index = faiss.read_index(str(paths["index"]))
         if index.ntotal == 0:
-            return {"album_id": album_id, "matches": [], "message": "No indexed faces in this album."}
+            return {
+                "album_id": album_id,
+                "matches": [],
+                "message": "No indexed faces in this album.",
+            }
+
         k = max(1, min(int(limit), 500, index.ntotal))
         scores, ids = index.search(query, k)
-        face_ids = [int(value) for value in ids[0] if value >= 0]
-        if not face_ids:
+        valid = [(int(face_id), float(score)) for face_id, score in zip(ids[0], scores[0]) if face_id >= 0]
+        if not valid:
             return {"album_id": album_id, "matches": []}
+
+        face_ids = [face_id for face_id, _ in valid]
+        score_by_id = dict(valid)
         placeholders = ",".join("?" for _ in face_ids)
+
+        with get_embedding_connection(paths["embedding_db"]) as connection:
+            face_rows = connection.execute(
+                f"""
+                SELECT id AS face_id, photo_id, confidence
+                FROM face_embeddings
+                WHERE id IN ({placeholders})
+                """,
+                face_ids,
+            ).fetchall()
+
+        photo_ids = list({row["photo_id"] for row in face_rows})
+        if not photo_ids:
+            return {"album_id": album_id, "matches": []}
+
+        photo_placeholders = ",".join("?" for _ in photo_ids)
         with get_connection() as connection:
-            rows = connection.execute(f"""
-                SELECT f.id AS face_id, f.photo_id, f.confidence, p.filename, p.original_name
-                FROM face_embeddings f JOIN photos p ON p.id=f.photo_id
-                WHERE f.id IN ({placeholders}) AND f.album_id=?
-            """, (*face_ids, album_id)).fetchall()
-        score_by_id = {int(fid): float(score) for fid, score in zip(ids[0], scores[0]) if fid >= 0}
+            photo_rows = connection.execute(
+                f"""
+                SELECT id, filename, original_name
+                FROM photos
+                WHERE album_id = ? AND id IN ({photo_placeholders})
+                """,
+                [album_id, *photo_ids],
+            ).fetchall()
+
+        photos_by_id = {row["id"]: row for row in photo_rows}
         threshold = float(SIMILARITY_THRESHOLD)
         best_by_photo = {}
-        for row in rows:
+
+        for row in face_rows:
             score = score_by_id.get(row["face_id"], -1.0)
-            # Reject individual face matches below the calibrated provisional threshold.
             if score < threshold:
+                continue
+            photo = photos_by_id.get(row["photo_id"])
+            if photo is None:
                 continue
             current = best_by_photo.get(row["photo_id"])
             if current is None or score > current["similarity"]:
                 best_by_photo[row["photo_id"]] = {
-                    "photo_id": row["photo_id"], "name": row["original_name"],
-                    "url": f"/storage/{album_id}/{row['filename']}",
-                    "similarity": score, "face_confidence": row["confidence"],
+                    "photo_id": row["photo_id"],
+                    "name": photo["original_name"],
+                    "url": photo_url(album_id, photo["filename"]),
+                    "similarity": score,
+                    "face_confidence": row["confidence"],
                 }
-        matches = sorted(best_by_photo.values(), key=lambda item: item["similarity"], reverse=True)
-        return {"album_id": album_id, "matches": matches,
-                "similarity_threshold": threshold,
-                "note": "Threshold is provisional (55%) and should be validated on representative photos."}
+
+        matches = sorted(
+            best_by_photo.values(),
+            key=lambda item: item["similarity"],
+            reverse=True,
+        )
+        return {
+            "album_id": album_id,
+            "matches": matches,
+            "similarity_threshold": threshold,
+            "note": "Threshold is provisional (55%) and should be validated on representative photos.",
+        }
     finally:
         detector = None
         recognizer = None
