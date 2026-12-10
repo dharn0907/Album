@@ -147,8 +147,9 @@ def initialize_embedding_database(path: Path):
 def migrate_existing_album_data():
     """Move existing album files and copy existing embeddings/indexes into album folders.
 
-    This migration is idempotent. The old SQLite embedding rows and old storage files
-    are intentionally retained as a safety copy; new requests use the per-album paths.
+    This migration is idempotent. Legacy photos and FAISS files are retained where
+    practical as a safety copy; the old global embedding table is dropped only after
+    its rows have been copied into the per-album SQLite databases.
     """
     with get_connection() as connection:
         albums = connection.execute("SELECT id, name FROM albums").fetchall()
