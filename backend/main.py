@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import gc
 import io
+import json
 import re
 import shutil
 import sqlite3
@@ -17,6 +18,7 @@ from fastapi.staticfiles import StaticFiles
 from PIL import Image, UnidentifiedImageError
 
 from config import FACE_DETECTOR, FACE_RECOGNIZER, SIMILARITY_THRESHOLD
+from model_registry import DETECTOR_REGISTRY, RECOGNIZER_REGISTRY
 from services.scrfd_detector import SCRFDDetector
 from services.face_recognizer import FaceRecognizer
 
@@ -36,6 +38,18 @@ for folder in (DATABASE_DIR, ALBUM_DATA_DIR, LEGACY_STORAGE_DIR, LEGACY_INDEX_DI
 DB_PATH = DATABASE_DIR / "album.db"
 MAX_UPLOAD_SIZE = 25 * 1024 * 1024
 EMBEDDING_DIM = 512
+MODEL_PREFERENCES_PATH = DATABASE_DIR / "model_preferences.json"
+ACTIVE_FACE_DETECTOR = FACE_DETECTOR
+ACTIVE_FACE_RECOGNIZER = FACE_RECOGNIZER
+if MODEL_PREFERENCES_PATH.is_file():
+    try:
+        saved_preferences = json.loads(MODEL_PREFERENCES_PATH.read_text(encoding="utf-8"))
+        if saved_preferences.get("detector") in DETECTOR_REGISTRY:
+            ACTIVE_FACE_DETECTOR = saved_preferences["detector"]
+        if saved_preferences.get("recognizer") in RECOGNIZER_REGISTRY:
+            ACTIVE_FACE_RECOGNIZER = saved_preferences["recognizer"]
+    except (OSError, ValueError):
+        pass
 
 app = FastAPI(title="Album Face Search API", version="2.1.0")
 app.add_middleware(
@@ -289,8 +303,8 @@ def build_album_index(album_id: str):
     detector = recognizer = None
     inserted = 0
     try:
-        detector = SCRFDDetector()
-        recognizer = FaceRecognizer()
+        detector = SCRFDDetector(model_name=ACTIVE_FACE_DETECTOR)
+        recognizer = FaceRecognizer(model_name=ACTIVE_FACE_RECOGNIZER)
 
         with get_embedding_connection(paths["embedding_db"]) as connection:
             connection.execute("DELETE FROM face_embeddings")
@@ -406,6 +420,50 @@ def build_album_index(album_id: str):
         detector = None
         recognizer = None
         gc.collect()
+
+
+@app.get("/api/models")
+def get_model_preferences():
+    detector_dir = BASE_DIR / "models" / "detectors"
+    recognizer_dir = BASE_DIR / "models" / "recognizers"
+    return {
+        "detector": ACTIVE_FACE_DETECTOR,
+        "recognizer": ACTIVE_FACE_RECOGNIZER,
+        "detectors": [
+            {"id": key, "label": key.replace("_", " ").upper(), "installed": (detector_dir / value["file"]).is_file()}
+            for key, value in DETECTOR_REGISTRY.items()
+        ],
+        "recognizers": [
+            {"id": key, "label": key.replace("_", " ").upper(), "installed": (recognizer_dir / value["file"]).is_file()}
+            for key, value in RECOGNIZER_REGISTRY.items()
+        ],
+    }
+
+
+@app.post("/api/models/preferences")
+def save_model_preferences(payload: dict):
+    global ACTIVE_FACE_DETECTOR, ACTIVE_FACE_RECOGNIZER
+    detector_name = payload.get("detector")
+    recognizer_name = payload.get("recognizer")
+    if detector_name not in DETECTOR_REGISTRY or recognizer_name not in RECOGNIZER_REGISTRY:
+        raise HTTPException(400, "Select a supported detector and recognizer.")
+    detector_path = BASE_DIR / "models" / "detectors" / DETECTOR_REGISTRY[detector_name]["file"]
+    recognizer_path = BASE_DIR / "models" / "recognizers" / RECOGNIZER_REGISTRY[recognizer_name]["file"]
+    missing = [str(path.name) for path in (detector_path, recognizer_path) if not path.is_file()]
+    if missing:
+        raise HTTPException(409, {"message": "Selected model files are not installed.", "missing": missing})
+    with get_connection() as connection:
+        running = connection.execute("SELECT COUNT(*) AS count FROM album_index_state WHERE status='indexing'").fetchone()["count"]
+    if running:
+        raise HTTPException(409, "Wait for album indexing to finish before changing models.")
+    ACTIVE_FACE_DETECTOR = detector_name
+    ACTIVE_FACE_RECOGNIZER = recognizer_name
+    MODEL_PREFERENCES_PATH.write_text(
+        json.dumps({"detector": detector_name, "recognizer": recognizer_name}, indent=2),
+        encoding="utf-8",
+    )
+    return {"status": "saved", "detector": ACTIVE_FACE_DETECTOR, "recognizer": ACTIVE_FACE_RECOGNIZER,
+            "message": "Preferences saved. Re-index albums before searching with the new models."}
 
 
 @app.get("/api/health")
