@@ -1,6 +1,7 @@
 ﻿from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 import os
 
@@ -141,7 +142,7 @@ class SCRFDDetector:
         return tensor, scale, (width, height)
 
     @staticmethod
-    @__import__("functools").lru_cache(maxsize=16)
+    @lru_cache(maxsize=16)
     def _anchor_centers(height, width, stride):
         grid_y, grid_x = np.meshgrid(
             np.arange(height),
