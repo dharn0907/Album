@@ -1,6 +1,5 @@
 ﻿from __future__ import annotations
 
-import os
 from pathlib import Path
 
 import cv2
@@ -9,9 +8,6 @@ import onnxruntime as ort
 
 from config import FACE_RECOGNIZER
 from model_registry import RECOGNIZER_REGISTRY
-
-
-_DLL_HANDLES = []
 
 # Standard five-point 112x112 face alignment template.
 REFERENCE_LANDMARKS = np.array(
@@ -55,8 +51,6 @@ class FaceRecognizer:
                 f"Recognizer model not found: {self.model_path}"
             )
 
-        self._register_cuda_dlls()
-
         options = ort.SessionOptions()
         options.graph_optimization_level = (
             ort.GraphOptimizationLevel.ORT_ENABLE_ALL
@@ -65,10 +59,7 @@ class FaceRecognizer:
         self.session = ort.InferenceSession(
             str(self.model_path),
             sess_options=options,
-            providers=[
-                "CUDAExecutionProvider",
-                "CPUExecutionProvider",
-            ],
+            providers=["CPUExecutionProvider"],
         )
 
         inputs = self.session.get_inputs()
@@ -100,16 +91,6 @@ class FaceRecognizer:
         print(f"Input shape: {input_shape}")
         print(f"Output shape: {outputs[0].shape}")
         print(f"Providers: {self.session.get_providers()}")
-
-    @staticmethod
-    def _register_cuda_dlls():
-        import torch
-
-        torch_lib = Path(torch.__file__).resolve().parent / "lib"
-
-        if torch_lib.is_dir():
-            handle = os.add_dll_directory(str(torch_lib))
-            _DLL_HANDLES.append(handle)
 
     @staticmethod
     def align_face(
