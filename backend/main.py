@@ -351,7 +351,7 @@ def build_album_index(album_id: str):
         pending_faces = []
         pending_metadata = []
         inference_batch_size = max(
-            1, min(int(os.getenv("FACE_EMBEDDING_BATCH_SIZE", "16")), 128)
+            1, min(int(os.getenv("FACE_EMBEDDING_BATCH_SIZE", "32")), 128)
         )
         embedding_insert_sql = """
             INSERT INTO face_embeddings(
