@@ -206,12 +206,13 @@ class FaceRecognizer:
             if isinstance(declared_batch, int) and declared_batch > 0 and actual_count < batch_size:
                 chunk = chunk + [chunk[-1]] * (batch_size - actual_count)
 
+            inference_count = len(chunk)
             batch_tensor = np.ascontiguousarray(np.stack(chunk, axis=0), dtype=np.float32)
             output = self.session.run(
                 [self.output_name],
                 {self.input_name: batch_tensor},
             )[0]
-            output = np.asarray(output, dtype=np.float32).reshape(batch_size, -1)[:actual_count]
+            output = np.asarray(output, dtype=np.float32).reshape(inference_count, -1)[:actual_count]
 
             if output.shape[1] != self.EMBEDDING_SIZE:
                 raise RuntimeError(
