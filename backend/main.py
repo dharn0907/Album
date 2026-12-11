@@ -9,6 +9,7 @@ import re
 import shutil
 import sqlite3
 import threading
+import time
 import uuid
 from pathlib import Path
 
@@ -362,6 +363,15 @@ def build_album_index(album_id: str):
         embedding_buffer = []
         pending_faces = []
         pending_metadata = []
+        stage_seconds = {
+            "image_read": 0.0,
+            "face_detection": 0.0,
+            "embedding_preprocess_and_inference": 0.0,
+            "sqlite_writes": 0.0,
+            "faiss_build": 0.0,
+            "publish": 0.0,
+        }
+        indexing_started = time.perf_counter()
         inference_batch_size = max(
             1, min(int(os.getenv("FACE_EMBEDDING_BATCH_SIZE", "32")), 128)
         )
@@ -385,7 +395,9 @@ def build_album_index(album_id: str):
             if not pending_faces:
                 return
 
+            embedding_started = time.perf_counter()
             embeddings = recognizer.get_embeddings(pending_faces)
+            stage_seconds["embedding_preprocess_and_inference"] += time.perf_counter() - embedding_started
             for metadata, embedding in zip(pending_metadata, embeddings):
                 photo_id, bbox, confidence = metadata
                 embedding_buffer.append((
@@ -402,8 +414,12 @@ def build_album_index(album_id: str):
 
         for photo in photos:
             image_path = paths["photos"] / photo["filename"]
+            read_started = time.perf_counter()
             image = cv2.imread(str(image_path))
+            stage_seconds["image_read"] += time.perf_counter() - read_started
+            detect_started = time.perf_counter()
             detections = detector.detect(image) if image is not None else []
+            stage_seconds["face_detection"] += time.perf_counter() - detect_started
 
             for detection in detections:
                 if detection.landmarks is not None:
@@ -429,8 +445,10 @@ def build_album_index(album_id: str):
             if processed_photos % 5 == 0 or processed_photos == len(photos):
                 flush_face_batch()
                 if embedding_buffer:
+                    sqlite_started = time.perf_counter()
                     with embedding_connection(working_embedding_db) as connection:
                         connection.executemany(embedding_insert_sql, embedding_buffer)
+                    stage_seconds["sqlite_writes"] += time.perf_counter() - sqlite_started
                     inserted += len(embedding_buffer)
                     embedding_buffer.clear()
 
@@ -440,6 +458,7 @@ def build_album_index(album_id: str):
                         (processed_photos, inserted, album_id),
                     )
 
+        faiss_started = time.perf_counter()
         base = faiss.IndexFlatIP(EMBEDDING_DIM)
         index = faiss.IndexIDMap2(base)
         with embedding_connection(working_embedding_db) as connection:
@@ -460,10 +479,13 @@ def build_album_index(album_id: str):
                 del vectors, ids, batch
 
         faiss.write_index(index, str(temp_path))
+        stage_seconds["faiss_build"] += time.perf_counter() - faiss_started
+        publish_started = time.perf_counter()
         # Publish the new embedding database and FAISS index only after the
         # complete replacement has been built successfully.
         working_embedding_db.replace(paths["embedding_db"])
         temp_path.replace(paths["index"])
+        stage_seconds["publish"] += time.perf_counter() - publish_started
         del index, base
 
         with get_connection() as connection:
@@ -482,6 +504,16 @@ def build_album_index(album_id: str):
                     indexed_at=CURRENT_TIMESTAMP
             """, (album_id, inserted, len(photos), processed_photos, ACTIVE_FACE_DETECTOR, ACTIVE_FACE_RECOGNIZER))
 
+        total_seconds = time.perf_counter() - indexing_started
+        print("[INDEXING PERFORMANCE] " + " | ".join(
+            f"{name}: {seconds:.2f}s" for name, seconds in stage_seconds.items()
+        ))
+        print(
+            f"[INDEXING PERFORMANCE] total: {total_seconds:.2f}s | "
+            f"photos: {len(photos)} | faces: {inserted} | "
+            f"photos/sec: {len(photos) / total_seconds:.2f}" if total_seconds > 0
+            else "[INDEXING PERFORMANCE] total: 0.00s"
+        )
         return {
             "album_id": album_id,
             "status": "ready",
