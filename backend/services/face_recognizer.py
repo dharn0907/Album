@@ -189,7 +189,7 @@ class FaceRecognizer:
                 face = self.align_face(face, landmarks)
             prepared.append(self.preprocess(face)[0])
 
-        configured_batch = int(os.getenv("FACE_EMBEDDING_BATCH_SIZE", "16"))
+        configured_batch = int(os.getenv("FACE_EMBEDDING_BATCH_SIZE", "32"))
         configured_batch = max(1, min(configured_batch, 128))
         declared_batch = self.session.get_inputs()[0].shape[0]
 
