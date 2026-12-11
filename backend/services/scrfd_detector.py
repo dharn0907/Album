@@ -1,6 +1,5 @@
 ﻿from __future__ import annotations
 
-import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -10,9 +9,6 @@ import onnxruntime as ort
 
 from config import DETECTION_THRESHOLD, INPUT_SIZE, FACE_DETECTOR
 from model_registry import DETECTOR_REGISTRY
-
-
-_DLL_HANDLES = []
 
 
 @dataclass
@@ -70,15 +66,13 @@ class SCRFDDetector:
         if not 0 < self.nms_threshold < 1:
             raise ValueError("NMS threshold must be between 0 and 1.")
 
-        self._register_cuda_dlls()
-
         options = ort.SessionOptions()
         options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
 
         self.session = ort.InferenceSession(
             str(self.model_path),
             sess_options=options,
-            providers=["CUDAExecutionProvider", "CPUExecutionProvider"],
+            providers=["CPUExecutionProvider"],
         )
 
         self.input_name = self.session.get_inputs()[0].name
@@ -103,16 +97,6 @@ class SCRFDDetector:
         print(f"Model file: {self.model_path.name}")
         print(f"Landmarks: {self.has_landmarks}")
         print(f"Providers: {self.session.get_providers()}")
-
-    @staticmethod
-    def _register_cuda_dlls():
-        import torch
-
-        torch_lib = Path(torch.__file__).resolve().parent / "lib"
-
-        if torch_lib.is_dir():
-            handle = os.add_dll_directory(str(torch_lib))
-            _DLL_HANDLES.append(handle)
 
     def _preprocess(self, image: np.ndarray):
         if not isinstance(image, np.ndarray):
