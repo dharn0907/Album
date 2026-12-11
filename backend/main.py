@@ -319,14 +319,18 @@ def build_album_index(album_id: str):
             (album_id,),
         ).fetchall()
 
-    initialize_embedding_database(paths["embedding_db"])
+    # Build into a separate SQLite file so an interrupted re-index never
+    # destroys the album's currently usable embeddings.
+    working_embedding_db = paths["embedding_db"].with_name("embeddings.build.sqlite3")
+    if working_embedding_db.exists():
+        working_embedding_db.unlink()
+    initialize_embedding_database(working_embedding_db)
+    temp_path = paths["index"].with_suffix(".faiss.tmp")
+
     detector = recognizer = None
     inserted = 0
     try:
         detector, recognizer = get_active_models()
-
-        with get_embedding_connection(paths["embedding_db"]) as connection:
-            connection.execute("DELETE FROM face_embeddings")
 
         with get_connection() as connection:
             connection.execute("""
@@ -405,7 +409,7 @@ def build_album_index(album_id: str):
             if processed_photos % 5 == 0 or processed_photos == len(photos):
                 flush_face_batch()
                 if embedding_buffer:
-                    with get_embedding_connection(paths["embedding_db"]) as connection:
+                    with get_embedding_connection(working_embedding_db) as connection:
                         connection.executemany(embedding_insert_sql, embedding_buffer)
                     inserted += len(embedding_buffer)
                     embedding_buffer.clear()
@@ -418,9 +422,7 @@ def build_album_index(album_id: str):
 
         base = faiss.IndexFlatIP(EMBEDDING_DIM)
         index = faiss.IndexIDMap2(base)
-        temp_path = paths["index"].with_suffix(".faiss.tmp")
-
-        with get_embedding_connection(paths["embedding_db"]) as connection:
+        with get_embedding_connection(working_embedding_db) as connection:
             cursor = connection.execute(
                 "SELECT id, embedding FROM face_embeddings ORDER BY id"
             )
@@ -438,6 +440,9 @@ def build_album_index(album_id: str):
                 del vectors, ids, batch
 
         faiss.write_index(index, str(temp_path))
+        # Publish the new embedding database and FAISS index only after the
+        # complete replacement has been built successfully.
+        working_embedding_db.replace(paths["embedding_db"])
         temp_path.replace(paths["index"])
         del index, base
 
@@ -479,6 +484,10 @@ def build_album_index(album_id: str):
     finally:
         detector = None
         recognizer = None
+        if working_embedding_db.exists():
+            working_embedding_db.unlink()
+        if temp_path.exists():
+            temp_path.unlink()
         gc.collect()
 
 
