@@ -8,7 +8,7 @@ FACE_DETECTOR = os.getenv("FACE_DETECTOR", "scrfd_10g_kps")
 FACE_RECOGNIZER = os.getenv("FACE_RECOGNIZER", "arcface_r50")
 
 # Inference
-DEVICE = "cuda"
+DEVICE = "cpu"
 
 # Detection
 DETECTION_THRESHOLD = 0.60
