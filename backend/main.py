@@ -324,14 +324,25 @@ def build_album_index(album_id: str):
             """, (album_id, len(photos), ACTIVE_FACE_DETECTOR, ACTIVE_FACE_RECOGNIZER))
 
         processed_photos = 0
+        embedding_buffer = []
+        embedding_insert_sql = """
+            INSERT INTO face_embeddings(
+                photo_id, embedding, bbox_json, confidence,
+                detector_name, recognizer_name
+            ) VALUES (?, ?, ?, ?, ?, ?)
+        """
+
         for photo in photos:
             image_path = paths["photos"] / photo["filename"]
             image = cv2.imread(str(image_path))
             detections = detector.detect(image) if image is not None else []
-            rows = []
-            for detection in detections:
-                embedding = recognizer.get_embedding_from_detection(image, detection)
-                rows.append((
+            embeddings = (
+                recognizer.get_embeddings_from_detections(image, detections)
+                if detections else []
+            )
+
+            for detection, embedding in zip(detections, embeddings):
+                embedding_buffer.append((
                     photo["id"],
                     embedding.astype(np.float32).tobytes(),
                     str([float(value) for value in detection.bbox]),
@@ -339,22 +350,34 @@ def build_album_index(album_id: str):
                     ACTIVE_FACE_DETECTOR,
                     ACTIVE_FACE_RECOGNIZER,
                 ))
-            if rows:
+
+            if len(embedding_buffer) >= 256:
                 with get_embedding_connection(paths["embedding_db"]) as connection:
-                    connection.executemany("""
-                        INSERT INTO face_embeddings(
-                            photo_id, embedding, bbox_json, confidence,
-                            detector_name, recognizer_name
-                        ) VALUES (?, ?, ?, ?, ?, ?)
-                    """, rows)
-                inserted += len(rows)
+                    connection.executemany(embedding_insert_sql, embedding_buffer)
+                inserted += len(embedding_buffer)
+                embedding_buffer.clear()
 
             processed_photos += 1
-            with get_connection() as connection:
-                connection.execute(
-                    "UPDATE album_index_state SET processed_photo_count = ?, face_count = ? WHERE album_id = ?",
-                    (processed_photos, inserted, album_id),
-                )
+            # Persist progress in small groups to reduce SQLite transaction overhead.
+            if processed_photos % 5 == 0 or processed_photos == len(photos):
+                with get_connection() as connection:
+                    connection.execute(
+                        "UPDATE album_index_state SET processed_photo_count = ?, face_count = ? WHERE album_id = ?",
+                        (processed_photos, inserted + len(embedding_buffer), album_id),
+                    )
+
+        if embedding_buffer:
+            with get_embedding_connection(paths["embedding_db"]) as connection:
+                connection.executemany(embedding_insert_sql, embedding_buffer)
+            inserted += len(embedding_buffer)
+            embedding_buffer.clear()
+
+        # Ensure the final progress count and face count reflect all flushed rows.
+        with get_connection() as connection:
+            connection.execute(
+                "UPDATE album_index_state SET processed_photo_count = ?, face_count = ? WHERE album_id = ?",
+                (processed_photos, inserted, album_id),
+            )
 
         base = faiss.IndexFlatIP(EMBEDDING_DIM)
         index = faiss.IndexIDMap2(base)
