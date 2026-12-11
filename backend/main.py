@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import gc
+from contextlib import contextmanager
 import io
 import json
 import os
@@ -161,9 +162,20 @@ def get_embedding_connection(embedding_db_path: Path):
     return connection
 
 
+@contextmanager
+def embedding_connection(embedding_db_path: Path):
+    """Commit/rollback and always close an album SQLite connection."""
+    connection = get_embedding_connection(embedding_db_path)
+    try:
+        with connection:
+            yield connection
+    finally:
+        connection.close()
+
+
 def initialize_embedding_database(path: Path):
     path.parent.mkdir(parents=True, exist_ok=True)
-    with get_embedding_connection(path) as connection:
+    with embedding_connection(path) as connection:
         connection.execute("""
             CREATE TABLE IF NOT EXISTS face_embeddings (
                 id INTEGER PRIMARY KEY,
@@ -260,7 +272,7 @@ def migrate_existing_album_data():
                 ).fetchone()[0]
                 paths = album_paths(album["id"])
                 initialize_embedding_database(paths["embedding_db"])
-                with get_embedding_connection(paths["embedding_db"]) as target:
+                with embedding_connection(paths["embedding_db"]) as target:
                     actual = target.execute(
                         "SELECT COUNT(*) FROM face_embeddings"
                     ).fetchone()[0]
@@ -409,7 +421,7 @@ def build_album_index(album_id: str):
             if processed_photos % 5 == 0 or processed_photos == len(photos):
                 flush_face_batch()
                 if embedding_buffer:
-                    with get_embedding_connection(working_embedding_db) as connection:
+                    with embedding_connection(working_embedding_db) as connection:
                         connection.executemany(embedding_insert_sql, embedding_buffer)
                     inserted += len(embedding_buffer)
                     embedding_buffer.clear()
@@ -422,7 +434,7 @@ def build_album_index(album_id: str):
 
         base = faiss.IndexFlatIP(EMBEDDING_DIM)
         index = faiss.IndexIDMap2(base)
-        with get_embedding_connection(working_embedding_db) as connection:
+        with embedding_connection(working_embedding_db) as connection:
             cursor = connection.execute(
                 "SELECT id, embedding FROM face_embeddings ORDER BY id"
             )
@@ -484,10 +496,15 @@ def build_album_index(album_id: str):
     finally:
         detector = None
         recognizer = None
-        if working_embedding_db.exists():
-            working_embedding_db.unlink()
-        if temp_path.exists():
-            temp_path.unlink()
+        # SQLite connections are explicitly closed by embedding_connection().
+        # Never let a Windows file-lock cleanup error hide the original indexing
+        # exception; an orphaned staging file is safe and is replaced next run.
+        for temporary_path in (working_embedding_db, temp_path):
+            try:
+                if temporary_path.exists():
+                    temporary_path.unlink()
+            except OSError:
+                pass
         gc.collect()
 
 
@@ -739,7 +756,7 @@ def get_index_status(album_id: str):
         ).fetchone()[0]
 
     initialize_embedding_database(paths["embedding_db"])
-    with get_embedding_connection(paths["embedding_db"]) as connection:
+    with embedding_connection(paths["embedding_db"]) as connection:
         face_count = connection.execute(
             "SELECT COUNT(*) FROM face_embeddings"
         ).fetchone()[0]
@@ -841,7 +858,7 @@ async def search_album(
 
         # Read the album's face rows in one query. Avoid SQLite's bound-variable
         # limit, which can be exceeded for albums containing many detected faces.
-        with get_embedding_connection(paths["embedding_db"]) as connection:
+        with embedding_connection(paths["embedding_db"]) as connection:
             face_rows = connection.execute("""
                 SELECT id AS face_id, photo_id, confidence
                 FROM face_embeddings
