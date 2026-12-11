@@ -1,6 +1,7 @@
 ﻿from __future__ import annotations
 
 from pathlib import Path
+import os
 
 import cv2
 import numpy as np
@@ -52,8 +53,12 @@ class FaceRecognizer:
             )
 
         options = ort.SessionOptions()
-        options.graph_optimization_level = (
-            ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        options.intra_op_num_threads = max(0, int(os.getenv("ORT_INTRA_OP_THREADS", "0")))
+        options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        options.add_session_config_entry(
+            "session.intra_op.allow_spinning",
+            os.getenv("ORT_INTRA_OP_ALLOW_SPINNING", "1"),
         )
 
         self.session = ort.InferenceSession(
@@ -165,46 +170,90 @@ class FaceRecognizer:
         tensor = np.transpose(tensor, (2, 0, 1))
         return np.ascontiguousarray(tensor[None, ...])
 
+    def get_embeddings(
+        self,
+        faces: list[tuple[np.ndarray, np.ndarray | None]],
+    ) -> list[np.ndarray]:
+        """Generate normalized embeddings in batches without changing preprocessing.
+
+        Each item is (face_image, optional_five_point_landmarks). Dynamic-batch
+        ONNX models use FACE_EMBEDDING_BATCH_SIZE; fixed-batch models are handled
+        safely, including padding the final partial batch.
+        """
+        if not faces:
+            return []
+
+        prepared = []
+        for face, landmarks in faces:
+            if landmarks is not None:
+                face = self.align_face(face, landmarks)
+            prepared.append(self.preprocess(face)[0])
+
+        configured_batch = int(__import__("os").getenv("FACE_EMBEDDING_BATCH_SIZE", "16"))
+        configured_batch = max(1, min(configured_batch, 128))
+        declared_batch = self.session.get_inputs()[0].shape[0]
+
+        if isinstance(declared_batch, int) and declared_batch > 0:
+            batch_size = declared_batch
+        else:
+            batch_size = configured_batch
+
+        embeddings = []
+        for start in range(0, len(prepared), batch_size):
+            chunk = prepared[start:start + batch_size]
+            actual_count = len(chunk)
+
+            if isinstance(declared_batch, int) and declared_batch > 0 and actual_count < batch_size:
+                chunk = chunk + [chunk[-1]] * (batch_size - actual_count)
+
+            batch_tensor = np.ascontiguousarray(np.stack(chunk, axis=0), dtype=np.float32)
+            output = self.session.run(
+                [self.output_name],
+                {self.input_name: batch_tensor},
+            )[0]
+            output = np.asarray(output, dtype=np.float32).reshape(batch_size, -1)[:actual_count]
+
+            if output.shape[1] != self.EMBEDDING_SIZE:
+                raise RuntimeError(
+                    f"Expected {self.EMBEDDING_SIZE}-dimensional embeddings, "
+                    f"received {output.shape}."
+                )
+
+            for embedding in output:
+                if not np.all(np.isfinite(embedding)):
+                    raise RuntimeError("Recognizer produced non-finite values.")
+
+                norm = np.linalg.norm(embedding)
+                if norm <= 1e-12:
+                    raise RuntimeError("Recognizer produced a zero embedding.")
+
+                embeddings.append(embedding / norm)
+
+        return embeddings
+
     def get_embedding(
         self,
         face: np.ndarray,
         landmarks: np.ndarray | None = None,
     ) -> np.ndarray:
-        if landmarks is not None:
-            face = self.align_face(face, landmarks)
+        return self.get_embeddings([(face, landmarks)])[0]
 
-        tensor = self.preprocess(face)
-
-        output = self.session.run(
-            [self.output_name],
-            {self.input_name: tensor},
-        )[0]
-
-        embedding = np.asarray(output, dtype=np.float32).reshape(-1)
-
-        if embedding.shape != (self.EMBEDDING_SIZE,):
-            raise RuntimeError(
-                f"Expected 512-dimensional embedding, "
-                f"received {embedding.shape}."
-            )
-
-        if not np.all(np.isfinite(embedding)):
-            raise RuntimeError("Recognizer produced non-finite values.")
-
-        norm = np.linalg.norm(embedding)
-
-        if norm <= 1e-12:
-            raise RuntimeError("Recognizer produced a zero embedding.")
-
-        return embedding / norm
+    def get_embeddings_from_detections(
+        self,
+        image: np.ndarray,
+        detections,
+    ) -> list[np.ndarray]:
+        face_inputs = []
+        for detection in detections:
+            if detection.landmarks is not None:
+                face_inputs.append((image, detection.landmarks))
+            else:
+                face_inputs.append((self.crop_face(image, detection.bbox), None))
+        return self.get_embeddings(face_inputs)
 
     def get_embedding_from_detection(
         self,
         image: np.ndarray,
         detection,
     ) -> np.ndarray:
-        if detection.landmarks is not None:
-            return self.get_embedding(image, detection.landmarks)
-
-        face = self.crop_face(image, detection.bbox)
-        return self.get_embedding(face)
+        return self.get_embeddings_from_detections(image, [detection])[0]
