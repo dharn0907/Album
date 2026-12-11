@@ -6,6 +6,7 @@ import json
 import re
 import shutil
 import sqlite3
+import threading
 import uuid
 from pathlib import Path
 
@@ -50,6 +51,24 @@ if MODEL_PREFERENCES_PATH.is_file():
             ACTIVE_FACE_RECOGNIZER = saved_preferences["recognizer"]
     except (OSError, ValueError):
         pass
+
+# Keep one active CPU model pair in memory. Search requests no longer reload
+# large ONNX models for every query; changing preferences replaces the pair.
+_MODEL_CACHE_LOCK = threading.Lock()
+_MODEL_CACHE_KEY = None
+_MODEL_CACHE_VALUE = None
+
+
+def get_active_models():
+    global _MODEL_CACHE_KEY, _MODEL_CACHE_VALUE
+    key = (ACTIVE_FACE_DETECTOR, ACTIVE_FACE_RECOGNIZER)
+    with _MODEL_CACHE_LOCK:
+        if _MODEL_CACHE_KEY != key or _MODEL_CACHE_VALUE is None:
+            detector = SCRFDDetector(model_name=ACTIVE_FACE_DETECTOR)
+            recognizer = FaceRecognizer(model_name=ACTIVE_FACE_RECOGNIZER)
+            _MODEL_CACHE_KEY = key
+            _MODEL_CACHE_VALUE = (detector, recognizer)
+        return _MODEL_CACHE_VALUE
 
 app = FastAPI(title="Album Face Search API", version="2.1.0")
 app.add_middleware(
@@ -303,8 +322,7 @@ def build_album_index(album_id: str):
     detector = recognizer = None
     inserted = 0
     try:
-        detector = SCRFDDetector(model_name=ACTIVE_FACE_DETECTOR)
-        recognizer = FaceRecognizer(model_name=ACTIVE_FACE_RECOGNIZER)
+        detector, recognizer = get_active_models()
 
         with get_embedding_connection(paths["embedding_db"]) as connection:
             connection.execute("DELETE FROM face_embeddings")
@@ -758,8 +776,7 @@ async def search_album(
 
     detector = recognizer = index = None
     try:
-        detector = SCRFDDetector(model_name=ACTIVE_FACE_DETECTOR)
-        recognizer = FaceRecognizer(model_name=ACTIVE_FACE_RECOGNIZER)
+        detector, recognizer = get_active_models()
         detections = detector.detect(image)
         if not detections:
             raise HTTPException(422, "No face was detected in the reference image.")
