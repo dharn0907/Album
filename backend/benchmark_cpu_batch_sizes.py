@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import sqlite3
 import time
 from pathlib import Path
@@ -27,20 +28,35 @@ def main() -> int:
     backend_dir = Path(__file__).resolve().parent
     database_path = backend_dir / "database" / "album.db"
     with sqlite3.connect(database_path) as connection:
+        album = connection.execute(
+            "SELECT name FROM albums WHERE id = ?", (args.album_id,)
+        ).fetchone()
         rows = connection.execute(
             "SELECT filename FROM photos WHERE album_id = ? ORDER BY created_at LIMIT ?",
             (args.album_id, max(1, args.max_photos)),
         ).fetchall()
+
+    if album is None:
+        raise SystemExit("Album not found.")
     if not rows:
         raise SystemExit("No photos found for this album ID.")
+
+    safe_name = re.sub(r"[^a-zA-Z0-9_-]+", "_", album[0].strip()).strip("_").lower()
+    album_folder = f"{(safe_name or 'album')[:40]}_{args.album_id[:8]}"
 
     os.environ["ORT_INTRA_OP_THREADS"] = str(max(1, args.threads))
     os.environ["FACE_EMBEDDING_BATCH_SIZE"] = "32"
 
     detector = SCRFDDetector()
     recognizer = FaceRecognizer()
-    print(f"[BENCHMARK CONFIG] CPU threads={args.threads} | providers={recognizer.session.get_providers()}")
-    print(f"[BENCHMARK CONFIG] photos sampled={len(rows)} | max faces={args.max_faces}")
+    print(
+        f"[BENCHMARK CONFIG] CPU threads={args.threads} | "
+        f"providers={recognizer.session.get_providers()}"
+    )
+    print(
+        f"[BENCHMARK CONFIG] photos sampled={len(rows)} | "
+        f"max faces={args.max_faces}"
+    )
 
     face_inputs: list[tuple[np.ndarray, np.ndarray | None]] = []
     photos_read = 0
@@ -48,18 +64,9 @@ def main() -> int:
     read_seconds = 0.0
 
     for (filename,) in rows:
-        image_path = backend_dir / "database" / "albums"
-        # Resolve the album's photo directory from the catalogue name and ID prefix.
-        with sqlite3.connect(database_path) as connection:
-            album = connection.execute(
-                "SELECT name FROM albums WHERE id = ?", (args.album_id,)
-            ).fetchone()
-        if album is None:
-            raise SystemExit("Album not found.")
-        safe_name = "".join(ch if ch.isalnum() or ch in "_-" else "_" for ch in album[0].strip()).strip("_").lower()
-        album_folder = f"{(safe_name or 'album')[:40]}_{args.album_id[:8]}"
-        image_path = backend_dir / "database" / "albums" / album_folder / "photos" / filename
-
+        image_path = (
+            backend_dir / "database" / "albums" / album_folder / "photos" / filename
+        )
         started = time.perf_counter()
         image = cv2.imread(str(image_path))
         read_seconds += time.perf_counter() - started
@@ -101,10 +108,11 @@ def main() -> int:
     results = []
     for size in sizes:
         os.environ["FACE_EMBEDDING_BATCH_SIZE"] = str(size)
-        # One warm-up pass, excluded from the reported measurement.
         recognizer.get_embeddings(face_inputs[: min(16, len(face_inputs))])
         started = time.perf_counter()
-        embeddings = np.asarray(recognizer.get_embeddings(face_inputs), dtype=np.float32)
+        embeddings = np.asarray(
+            recognizer.get_embeddings(face_inputs), dtype=np.float32
+        )
         elapsed = time.perf_counter() - started
         faces_per_second = len(face_inputs) / elapsed if elapsed else 0.0
         results.append((size, elapsed, faces_per_second))
@@ -112,6 +120,7 @@ def main() -> int:
             f"[BATCH RESULT] batch={size} | elapsed={elapsed:.2f}s | "
             f"faces/sec={faces_per_second:.2f}"
         )
+
         if reference is None:
             reference = embeddings
         else:
