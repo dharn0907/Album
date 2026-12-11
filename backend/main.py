@@ -365,6 +365,14 @@ def build_album_index(album_id: str):
         inference_batch_size = max(
             1, min(int(os.getenv("FACE_EMBEDDING_BATCH_SIZE", "32")), 128)
         )
+        print(
+            "[INDEXING CONFIG] "
+            f"Detector: {ACTIVE_FACE_DETECTOR} "
+            f"({DETECTOR_REGISTRY.get(ACTIVE_FACE_DETECTOR, {}).get('model', 'unknown')}) | "
+            f"Recognizer: {ACTIVE_FACE_RECOGNIZER} | "
+            "ONNX Runtime provider: CPUExecutionProvider | "
+            f"Face embedding batch size: {inference_batch_size}"
+        )
         embedding_insert_sql = """
             INSERT INTO face_embeddings(
                 photo_id, embedding, bbox_json, confidence,
