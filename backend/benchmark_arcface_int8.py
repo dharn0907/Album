@@ -135,7 +135,9 @@ def main() -> int:
         activation_type=QuantType.QUInt8,
         weight_type=QuantType.QInt8,
         calibrate_method=CalibrationMethod.MinMax,
-        per_channel=True,
+        # Per-tensor quantization avoids the DequantizeLinear axis attribute,
+        # which is not valid under this model's original opset 11.
+        per_channel=False,
         op_types_to_quantize=["Conv", "Gemm"],
         extra_options={
             "ActivationSymmetric": False,
