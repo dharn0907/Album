@@ -37,6 +37,8 @@ function App() {
   const [indexing, setIndexing] = useState(false);
   const [indexStatus, setIndexStatus] = useState(null);
   const [searchResults, setSearchResults] = useState([]);
+  const [searchReason, setSearchReason] = useState("");
+  const [sightRadarReady, setSightRadarReady] = useState(false);
   const [viewPhoto, setViewPhoto] = useState(null);
   const uploadRef = useRef(null);
   const referenceRef = useRef(null);
@@ -260,20 +262,26 @@ function App() {
   const indexRemaining = Math.max(0, indexTotal - indexProcessed);
   const indexPercent = indexTotal > 0 ? Math.round(indexProcessed / indexTotal * 100) : 0;
   const indexRunning = indexing || indexStatus?.status === "indexing";
-  const indexReady = indexStatus?.status === "ready" && !indexRunning;
+  const indexReady = sightRadarReady && !indexRunning;
 
   async function runIndexing() {
     if (!searchAlbum) { notify("Choose an album first."); return; }
     setIndexing(true);
+    setSightRadarReady(false);
     setIndexStatus(prev => ({ ...(prev || {}), status: "indexing", photos: indexTotal, processed_photos: 0 }));
     setSearchResults([]);
+    setSearchReason("");
     try {
-      const response = await api.post(`/api/albums/${searchAlbum}/index`);
-      setIndexStatus({ ...response.data, faces: response.data.faces_indexed, photos: response.data.photos_indexed });
-      notify(`Indexing complete: ${response.data.faces_indexed} faces from ${response.data.photos_indexed} photos.`);
+      const response = await api.post(`/api/albums/${searchAlbum}/sightradar/index`);
+      const result = response.data;
+      setIndexStatus({ status: "ready", photos: result.photos_indexed, processed_photos: result.photos_indexed, provider: "sightradar" });
+      setSightRadarReady(result.photos_failed === 0 && result.photos_indexed > 0);
+      notify(`SightRadar indexed ${result.photos_indexed}/${result.photos_total} photos.`);
+      if (result.photos_failed > 0) notify(`SightRadar indexed ${result.photos_indexed}/${result.photos_total}; ${result.photos_failed} failed.`);
     } catch (error) {
-      notify(error.response?.data?.detail || "Album indexing failed.");
-      refreshIndexStatus();
+      setSightRadarReady(false);
+      setIndexStatus(prev => ({ ...(prev || {}), status: "failed" }));
+      notify(error.response?.data?.detail || "SightRadar indexing failed.");
     } finally {
       setIndexing(false);
     }
@@ -290,13 +298,14 @@ function App() {
     try {
       const form = new FormData();
       form.append("reference", reference.file);
-      const response = await api.post(`/api/albums/${searchAlbum}/search`, form);
-      const matches = response.data.matches.map(match => ({
+      const response = await api.post(`/api/albums/${searchAlbum}/sightradar/search?limit=100`, form);
+      const matches = (response.data.matches || []).map(match => ({
         ...match,
         url: match.url.startsWith("http") ? match.url : `${API_BASE}${match.url}`,
       }));
       setSearchResults(matches);
-      notify(`Found ${matches.length} matching photos.`);
+      setSearchReason(response.data.reason || "");
+      notify(`SightRadar found ${matches.length} matching photos.`);
     } catch (error) {
       notify(error.response?.data?.detail || "Face search failed.");
       refreshIndexStatus();
@@ -446,16 +455,16 @@ function App() {
                     {albums.map(a => <option key={a.id} value={a.id}>{a.name}</option>)}
                   </select>
                   <div className="model-note" style={{ marginTop: 10 }}>
-                    {indexReady ? `Ready · ${indexStatus.faces ?? indexStatus.face_count ?? 0} faces indexed` : `Index status: ${indexStatus?.status || "not indexed"}`}
+                    {indexReady ? "Ready · SightRadar cloud index" : `Index status: ${indexStatus?.status || "not indexed"}`}
                   </div>
                   <div className={`index-progress-card ${indexRunning ? "is-indexing" : indexReady ? "is-complete" : ""}`}>
-                    <div className="index-progress-heading"><div className="index-progress-icon"><ScanFace size={19}/></div><div><strong>{indexRunning ? "Building your face index" : indexReady ? "Your album is ready" : "Album indexing"}</strong><span>{indexRunning ? "Finding and processing faces in every photo" : indexReady ? "All album photos have been processed" : "Start indexing to prepare your photos for search"}</span></div>{indexRunning ? <RefreshCw className="spin index-live-icon" size={18}/> : indexReady ? <CheckCircle2 className="index-done-icon" size={19}/> : <Clock3 className="index-wait-icon" size={18}/>}</div>
+                    <div className="index-progress-heading"><div className="index-progress-icon"><ScanFace size={19}/></div><div><strong>{indexRunning ? "Building your face index" : indexReady ? "Your album is ready" : "Album indexing"}</strong><span>{indexRunning ? "Uploading and indexing photos with SightRadar" : indexReady ? "Photos have been indexed by SightRadar" : "Start indexing to prepare your photos for search"}</span></div>{indexRunning ? <RefreshCw className="spin index-live-icon" size={18}/> : indexReady ? <CheckCircle2 className="index-done-icon" size={19}/> : <Clock3 className="index-wait-icon" size={18}/>}</div>
                     <div className="index-progress-track"><div className="index-progress-fill" style={{ width: `${indexReady ? 100 : indexPercent}%` }}/></div>
                     <div className="index-progress-stats"><div><strong>{indexTotal}</strong><span>Photos added</span></div><div><strong>{indexReady ? indexTotal : indexProcessed}</strong><span>Processed</span></div><div><strong>{indexReady ? 0 : indexRemaining}</strong><span>Remaining</span></div></div>
-                    <div className="index-progress-foot"><span>{indexRunning ? "Processing photos…" : indexReady ? "Index complete" : "Waiting to start"}</span><strong>{indexReady ? 100 : indexPercent}%</strong></div>
+                    <div className="index-progress-foot"><span>{indexRunning ? "Processing photos…" : indexReady ? "SightRadar index complete" : "Waiting to start"}</span><strong>{indexReady ? 100 : indexPercent}%</strong></div>
                   </div>
                   <button className="subtle-button" style={{ marginTop: 10, width: "100%", justifyContent: "center" }} disabled={!searchAlbum || indexing} onClick={runIndexing}>
-                    {indexing ? <><RefreshCw size={16} className="spin"/> Indexing album...</> : <><ScanFace size={16}/> {indexStatus?.status === "ready" ? "Rebuild face index" : "Build initial face index"}</>}
+                    {indexing ? <><RefreshCw size={16} className="spin"/> Indexing album...</> : <><ScanFace size={16}/> {sightRadarReady ? "Rebuild SightRadar index" : "Index with SightRadar"}</>}
                   </button>
                   <div className="panel-heading second-step"><div className="step-number">02</div><div><h3>Upload reference face</h3><p>Use a clear photo of the person.</p></div></div>
                   <input ref={referenceRef} type="file" accept="image/*" hidden onChange={e => {
@@ -466,7 +475,7 @@ function App() {
                     {reference ? <><img src={reference.url} alt="Reference face"/><span className="reference-replace">Change photo</span></> :
                       <><div className="upload-circle"><CloudUpload size={25}/></div><strong>Choose a reference photo</strong><span>Browse files from your device</span><small>JPG, PNG or WEBP</small></>}
                   </button>
-                  <div className="privacy-note"><ShieldCheck size={17}/><span>Reference image is selected locally. Temporary processing will be handled by the backend when connected.</span></div>
+                  <div className="privacy-note"><ShieldCheck size={17}/><span>Reference image is sent to your backend and processed by SightRadar for matching.</span></div>
                   {indexReady && <button className="primary-button search-submit" disabled={searching || !reference} onClick={startSearch}>
                     {searching ? <><RefreshCw size={17} className="spin"/> Preparing...</> : <><Search size={17}/> Search faces</>}
                   </button>}
@@ -494,7 +503,7 @@ function App() {
                   ))}
                 </div>
               ) : (
-                <div className="results-placeholder"><div className="results-icon"><SearchCheck size={22}/></div><div><strong>Search results will appear here</strong><p>Build the album index first, then upload a reference image to find matching photos.</p></div></div>
+                <div className="results-placeholder"><div className="results-icon"><SearchCheck size={22}/></div><div><strong>Search results will appear here</strong><p>{searchReason === "low_quality_selfie" ? "SightRadar could not detect a clear face. Try a sharper, front-facing photo with good lighting." : "Index the album with SightRadar, then upload a reference image to find matching photos."}</p></div></div>
               )}
             </>
           )}
