@@ -180,3 +180,5 @@
 .photo-viewer-caption{width:100%;display:flex;justify-content:space-between;gap:14px;padding:13px 17px;background:#202231;color:#fff;font-size:11px}.photo-viewer-caption span{color:#c3baff;white-space:nowrap}
 @media(max-width:700px){.photo-viewer-backdrop{padding:10px}.photo-viewer{height:82vh;border-radius:10px}.photo-viewer-caption{font-size:10px;padding:11px 12px}}
 @media(prefers-reduced-motion:reduce){.index-progress-card,.index-progress-fill,.is-indexing .index-progress-fill:after,.photo-viewer-backdrop,.photo-viewer{animation:none;transition:none}}
+
+.operation-timing{display:flex;align-items:center;gap:9px;flex-wrap:wrap;margin-top:20px;padding:12px 15px;border:1px solid #e8e6f7;border-radius:10px;background:#fbfaff;color:#7771ad;font-size:11px}.operation-timing strong{color:#39364f;font-variant-numeric:tabular-nums}.operation-timing>span:last-child{margin-left:auto;color:#8d8da0}
