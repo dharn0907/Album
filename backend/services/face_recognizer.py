@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 from pathlib import Path
 import os
@@ -164,10 +164,8 @@ class FaceRecognizer:
         # InsightFace ArcFace and MobileFaceNet exports use RGB input.
         model_input = resized if self.model_config["family"] == "adaface" else cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
 
-        # Normalize in-place to avoid allocating two additional full-size arrays.
         tensor = model_input.astype(np.float32)
-        tensor -= 127.5
-        tensor /= 127.5
+        tensor = (tensor - 127.5) / 127.5
 
         tensor = np.transpose(tensor, (2, 0, 1))
         return np.ascontiguousarray(tensor[None, ...])
@@ -176,25 +174,20 @@ class FaceRecognizer:
         self,
         faces: list[tuple[np.ndarray, np.ndarray | None]],
     ) -> list[np.ndarray]:
-        """Generate normalized embeddings in batches without changing model inputs.
+        """Generate normalized embeddings in batches without changing preprocessing.
 
-        Each item is (face_image, optional_five_point_landmarks). Preprocessed
-        tensors are written into one contiguous array to avoid the intermediate
-        list + np.stack copies used by the previous implementation.
+        Each item is (face_image, optional_five_point_landmarks). Dynamic-batch
+        ONNX models use FACE_EMBEDDING_BATCH_SIZE; fixed-batch models are handled
+        safely, including padding the final partial batch.
         """
         if not faces:
             return []
 
-        # Allocate the final contiguous batch buffer once. Each face still uses
-        # the same alignment, resize, color conversion and normalization path.
-        prepared = np.empty(
-            (len(faces), 3, *self.INPUT_SIZE),
-            dtype=np.float32,
-        )
-        for index, (face, landmarks) in enumerate(faces):
+        prepared = []
+        for face, landmarks in faces:
             if landmarks is not None:
                 face = self.align_face(face, landmarks)
-            prepared[index] = self.preprocess(face)[0]
+            prepared.append(self.preprocess(face)[0])
 
         configured_batch = int(os.getenv("FACE_EMBEDDING_BATCH_SIZE", "32"))
         configured_batch = max(1, min(configured_batch, 128))
@@ -210,27 +203,16 @@ class FaceRecognizer:
             chunk = prepared[start:start + batch_size]
             actual_count = len(chunk)
 
-            if (
-                isinstance(declared_batch, int)
-                and declared_batch > 0
-                and actual_count < batch_size
-            ):
-                padding = np.repeat(
-                    chunk[-1:],
-                    batch_size - actual_count,
-                    axis=0,
-                )
-                batch_tensor = np.concatenate((chunk, padding), axis=0)
-            else:
-                batch_tensor = chunk
+            if isinstance(declared_batch, int) and declared_batch > 0 and actual_count < batch_size:
+                chunk = chunk + [chunk[-1]] * (batch_size - actual_count)
 
+            inference_count = len(chunk)
+            batch_tensor = np.ascontiguousarray(np.stack(chunk, axis=0), dtype=np.float32)
             output = self.session.run(
                 [self.output_name],
                 {self.input_name: batch_tensor},
             )[0]
-            output = np.asarray(output, dtype=np.float32).reshape(
-                len(batch_tensor), -1
-            )[:actual_count]
+            output = np.asarray(output, dtype=np.float32).reshape(inference_count, -1)[:actual_count]
 
             if output.shape[1] != self.EMBEDDING_SIZE:
                 raise RuntimeError(
@@ -238,15 +220,15 @@ class FaceRecognizer:
                     f"received {output.shape}."
                 )
 
-            if not np.all(np.isfinite(output)):
-                raise RuntimeError("Recognizer produced non-finite values.")
+            for embedding in output:
+                if not np.all(np.isfinite(embedding)):
+                    raise RuntimeError("Recognizer produced non-finite values.")
 
-            norms = np.linalg.norm(output, axis=1, keepdims=True)
-            if np.any(norms <= 1e-12):
-                raise RuntimeError("Recognizer produced a zero embedding.")
+                norm = np.linalg.norm(embedding)
+                if norm <= 1e-12:
+                    raise RuntimeError("Recognizer produced a zero embedding.")
 
-            normalized = output / norms
-            embeddings.extend(normalized)
+                embeddings.append(embedding / norm)
 
         return embeddings
 
