@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import gc
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import io
 import json
@@ -319,6 +321,43 @@ def index_file(album_id: str) -> Path:
     return album_paths(album_id)["index"]
 
 
+def _read_photo_image(photo, photos_dir: Path):
+    """Read one photo and return its decode duration for indexing metrics."""
+    started = time.perf_counter()
+    image = cv2.imread(str(photos_dir / photo["filename"]))
+    return image, time.perf_counter() - started
+
+
+def iter_preloaded_photos(photos, photos_dir: Path, workers: int = 2, queue_size: int = 4):
+    """Yield photos in original order while decoding a bounded number ahead."""
+    worker_count = max(1, int(workers))
+    max_pending = max(worker_count, int(queue_size))
+    photo_iter = iter(photos)
+    pending = deque()
+
+    with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="photo-loader") as executor:
+        for _ in range(max_pending):
+            try:
+                photo = next(photo_iter)
+            except StopIteration:
+                break
+            pending.append((photo, executor.submit(_read_photo_image, photo, photos_dir)))
+
+        while pending:
+            photo, future = pending.popleft()
+            result = future.result()
+            try:
+                next_photo = next(photo_iter)
+            except StopIteration:
+                next_photo = None
+            if next_photo is not None:
+                pending.append((
+                    next_photo,
+                    executor.submit(_read_photo_image, next_photo, photos_dir),
+                ))
+            yield photo, result
+
+
 def build_album_index(album_id: str):
     paths = album_paths(album_id)
     with get_connection() as connection:
@@ -412,11 +451,20 @@ def build_album_index(album_id: str):
             pending_faces.clear()
             pending_metadata.clear()
 
-        for photo in photos:
-            image_path = paths["photos"] / photo["filename"]
-            read_started = time.perf_counter()
-            image = cv2.imread(str(image_path))
-            stage_seconds["image_read"] += time.perf_counter() - read_started
+        loader_workers = max(1, min(int(os.getenv("IMAGE_LOAD_WORKERS", "2")), 4))
+        loader_queue_size = max(loader_workers, min(int(os.getenv("IMAGE_LOAD_QUEUE_SIZE", "4")), 8))
+        print(
+            f"[INDEXING CONFIG] Image loader workers={loader_workers} | "
+            f"prefetch queue={loader_queue_size}"
+        )
+
+        for photo, (image, read_seconds) in iter_preloaded_photos(
+            photos,
+            paths["photos"],
+            workers=loader_workers,
+            queue_size=loader_queue_size,
+        ):
+            stage_seconds["image_read"] += read_seconds
             detect_started = time.perf_counter()
             detections = detector.detect(image) if image is not None else []
             stage_seconds["face_detection"] += time.perf_counter() - detect_started
