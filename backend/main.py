@@ -27,6 +27,7 @@ from config import FACE_DETECTOR, FACE_RECOGNIZER, SIMILARITY_THRESHOLD
 from model_registry import DETECTOR_REGISTRY, RECOGNIZER_REGISTRY
 from services.scrfd_detector import SCRFDDetector
 from services.face_recognizer import FaceRecognizer
+from sightradar_client import SightRadarClient, SightRadarError
 
 BASE_DIR = Path(__file__).resolve().parent
 
@@ -288,6 +289,37 @@ def migrate_existing_album_data():
 
 
 initialize_database()
+
+def initialize_sightradar_database():
+    with get_connection() as connection:
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS sightradar_album_state (
+                album_id TEXT PRIMARY KEY,
+                collection_id TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'not_indexed',
+                photo_count INTEGER NOT NULL DEFAULT 0,
+                processed_photo_count INTEGER NOT NULL DEFAULT 0,
+                face_count INTEGER NOT NULL DEFAULT 0,
+                elapsed_seconds REAL NOT NULL DEFAULT 0,
+                indexed_at TIMESTAMP,
+                last_error TEXT,
+                FOREIGN KEY(album_id) REFERENCES albums(id) ON DELETE CASCADE
+            )
+        """)
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS sightradar_indexed_photos (
+                album_id TEXT NOT NULL,
+                photo_id TEXT NOT NULL,
+                detected_face_count INTEGER NOT NULL DEFAULT 0,
+                indexed_face_count INTEGER NOT NULL DEFAULT 0,
+                elapsed_seconds REAL NOT NULL DEFAULT 0,
+                indexed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY(album_id, photo_id),
+                FOREIGN KEY(album_id) REFERENCES albums(id) ON DELETE CASCADE
+            )
+        """)
+
+initialize_sightradar_database()
 migrate_existing_album_data()
 
 # The public URL points into the album's own folder under database/albums.
@@ -1037,3 +1069,210 @@ async def search_album(
         recognizer = None
         index = None
         gc.collect()
+
+
+def _sightradar_state(album_id: str):
+    with get_connection() as connection:
+        state = connection.execute(
+            "SELECT * FROM sightradar_album_state WHERE album_id = ?", (album_id,)
+        ).fetchone()
+        total = connection.execute(
+            "SELECT COUNT(*) FROM photos WHERE album_id = ?", (album_id,)
+        ).fetchone()[0]
+        processed = connection.execute(
+            "SELECT COUNT(*) FROM sightradar_indexed_photos WHERE album_id = ?", (album_id,)
+        ).fetchone()[0]
+        faces = connection.execute(
+            "SELECT COALESCE(SUM(indexed_face_count), 0) FROM sightradar_indexed_photos WHERE album_id = ?",
+            (album_id,),
+        ).fetchone()[0]
+    return {
+        "album_id": album_id,
+        "provider": "sightradar",
+        "collection_id": state["collection_id"] if state else SightRadarClient.collection_id(album_id),
+        "status": state["status"] if state else "not_indexed",
+        "photos": total,
+        "processed_photos": processed,
+        "faces_indexed": int(faces),
+        "elapsed_seconds": float(state["elapsed_seconds"]) if state else 0.0,
+        "indexed_at": state["indexed_at"] if state else None,
+        "last_error": state["last_error"] if state else None,
+    }
+
+
+@app.get("/api/albums/{album_id}/sightradar/index-status")
+def get_sightradar_index_status(album_id: str):
+    album_paths(album_id, create=False)
+    result = _sightradar_state(album_id)
+    if result["status"] == "ready" and result["processed_photos"] < result["photos"]:
+        result["status"] = "stale"
+    return result
+
+
+@app.post("/api/albums/{album_id}/sightradar/index")
+def index_album_sightradar(album_id: str):
+    paths = album_paths(album_id)
+    client = SightRadarClient()
+    collection_id = client.collection_id(album_id)
+    with get_connection() as connection:
+        photos = connection.execute(
+            "SELECT id, filename, original_name FROM photos WHERE album_id = ? ORDER BY created_at",
+            (album_id,),
+        ).fetchall()
+        existing = {
+            row["photo_id"] for row in connection.execute(
+                "SELECT photo_id FROM sightradar_indexed_photos WHERE album_id = ?", (album_id,)
+            ).fetchall()
+        }
+        connection.execute("""
+            INSERT INTO sightradar_album_state(album_id, collection_id, status, photo_count, last_error)
+            VALUES (?, ?, 'indexing', ?, NULL)
+            ON CONFLICT(album_id) DO UPDATE SET
+                collection_id=excluded.collection_id, status='indexing',
+                photo_count=excluded.photo_count, last_error=NULL
+        """, (album_id, collection_id, len(photos)))
+
+    started = time.perf_counter()
+    indexed_now = 0
+    failed = []
+    for photo in photos:
+        if photo["id"] in existing:
+            continue
+        image_path = paths["photos"] / photo["filename"]
+        photo_started = time.perf_counter()
+        try:
+            if not image_path.is_file():
+                raise RuntimeError("Local photo file is missing.")
+            payload = client.index_photo(
+                collection_id, photo["id"], image_path.read_bytes(), photo["filename"]
+            )
+            elapsed = time.perf_counter() - photo_started
+            detected = int(payload.get("detected_face_count", payload.get("indexed", 0)) or 0)
+            indexed_faces = int(payload.get("indexed", 0) or 0)
+            with get_connection() as connection:
+                connection.execute("""
+                    INSERT OR REPLACE INTO sightradar_indexed_photos(
+                        album_id, photo_id, detected_face_count, indexed_face_count, elapsed_seconds
+                    ) VALUES (?, ?, ?, ?, ?)
+                """, (album_id, photo["id"], detected, indexed_faces, elapsed))
+            indexed_now += 1
+        except Exception as exc:
+            failed.append({"photo_id": photo["id"], "name": photo["original_name"], "error": str(exc)})
+        elapsed_total = time.perf_counter() - started
+        with get_connection() as connection:
+            processed = connection.execute(
+                "SELECT COUNT(*) FROM sightradar_indexed_photos WHERE album_id = ?", (album_id,)
+            ).fetchone()[0]
+            face_total = connection.execute(
+                "SELECT COALESCE(SUM(indexed_face_count), 0) FROM sightradar_indexed_photos WHERE album_id = ?",
+                (album_id,),
+            ).fetchone()[0]
+            connection.execute("""
+                UPDATE sightradar_album_state
+                SET status='indexing', processed_photo_count=?, face_count=?, elapsed_seconds=?
+                WHERE album_id=?
+            """, (processed, face_total, elapsed_total, album_id))
+
+    elapsed_total = time.perf_counter() - started
+    final_state = "failed" if failed and not indexed_now and not existing else ("partial" if failed else "ready")
+    with get_connection() as connection:
+        processed = connection.execute(
+            "SELECT COUNT(*) FROM sightradar_indexed_photos WHERE album_id = ?", (album_id,)
+        ).fetchone()[0]
+        face_total = connection.execute(
+            "SELECT COALESCE(SUM(indexed_face_count), 0) FROM sightradar_indexed_photos WHERE album_id = ?",
+            (album_id,),
+        ).fetchone()[0]
+        connection.execute("""
+            UPDATE sightradar_album_state
+            SET status=?, photo_count=?, processed_photo_count=?, face_count=?,
+                elapsed_seconds=?, indexed_at=CASE WHEN ?='ready' THEN CURRENT_TIMESTAMP ELSE indexed_at END,
+                last_error=?
+            WHERE album_id=?
+        """, (final_state, len(photos), processed, face_total, elapsed_total, final_state,
+              "; ".join(item["error"] for item in failed[:3]) or None, album_id))
+    return {
+        **_sightradar_state(album_id),
+        "photos_total": len(photos),
+        "photos_indexed": processed,
+        "photos_newly_indexed": indexed_now,
+        "photos_failed": len(failed),
+        "failed": failed[:20],
+        "elapsed_seconds": round(elapsed_total, 3),
+    }
+
+
+@app.post("/api/albums/{album_id}/sightradar/search")
+async def search_album_sightradar(
+    album_id: str,
+    reference: UploadFile = File(...),
+    limit: int = 100,
+    threshold: float = 0.42,
+):
+    paths = album_paths(album_id, create=False)
+    state = _sightradar_state(album_id)
+    if state["status"] not in {"ready", "partial"} or state["processed_photos"] == 0:
+        raise HTTPException(409, "Index this album with SightRadar before searching.")
+    if state["processed_photos"] < state["photos"]:
+        raise HTTPException(409, "SightRadar indexing is incomplete. Finish indexing before searching.")
+    contents = await reference.read()
+    if not contents or len(contents) > MAX_UPLOAD_SIZE:
+        raise HTTPException(400, "Reference image is empty or exceeds 25 MB.")
+    started = time.perf_counter()
+    try:
+        client = SightRadarClient()
+        payload = client.search(
+            state["collection_id"], contents, reference.filename or "reference.jpg",
+            threshold=max(0.0, min(float(threshold), 1.0)),
+            limit=max(1, min(int(limit), 500)),
+        )
+    except SightRadarError as exc:
+        raise HTTPException(exc.status, exc.detail) from exc
+
+    raw_matches = payload.get("matches") or []
+    photo_ids = payload.get("photo_ids") or []
+    score_by_photo = {}
+    for match in raw_matches:
+        if isinstance(match, dict):
+            pid = match.get("photo_id") or match.get("photoId") or match.get("id")
+            if pid:
+                score_by_photo[str(pid)] = match.get("similarity", match.get("score", match.get("confidence")))
+    ordered_ids = list(dict.fromkeys([str(pid) for pid in photo_ids] + list(score_by_photo)))
+    if not ordered_ids:
+        ordered_ids = [
+            str(item.get("photo_id") or item.get("photoId") or item.get("id"))
+            for item in raw_matches if isinstance(item, dict) and (item.get("photo_id") or item.get("photoId") or item.get("id"))
+        ]
+    with get_connection() as connection:
+        rows = connection.execute(
+            "SELECT id, filename, original_name FROM photos WHERE album_id = ?", (album_id,)
+        ).fetchall()
+    photos_by_id = {row["id"]: row for row in rows}
+    matches = []
+    for pid in ordered_ids:
+        photo = photos_by_id.get(pid)
+        if not photo:
+            continue
+        raw_score = score_by_photo.get(pid)
+        try:
+            similarity = float(raw_score) if raw_score is not None else None
+        except (TypeError, ValueError):
+            similarity = None
+        matches.append({
+            "photo_id": pid,
+            "name": photo["original_name"],
+            "url": photo_url(album_id, photo["filename"]),
+            "similarity": similarity,
+        })
+    return {
+        "album_id": album_id,
+        "provider": "sightradar",
+        "matches": matches,
+        "reason": payload.get("reason"),
+        "diagnostics": {
+            "photos_scored": len(ordered_ids),
+            "photos_returned": len(matches),
+            "model_version": payload.get("model_version"),
+        },
+        "elapsed_seconds": round(time.perf_counter() - started, 3),
+    }
