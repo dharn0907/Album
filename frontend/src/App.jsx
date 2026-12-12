@@ -39,6 +39,7 @@ function App() {
   const [searchResults, setSearchResults] = useState([]);
   const [searchReason, setSearchReason] = useState("");
   const [sightRadarReady, setSightRadarReady] = useState(false);
+  const [searchElapsed, setSearchElapsed] = useState(null);
   const [viewPhoto, setViewPhoto] = useState(null);
   const uploadRef = useRef(null);
   const referenceRef = useRef(null);
@@ -242,12 +243,14 @@ function App() {
   }
 
   async function refreshIndexStatus(albumId = searchAlbum) {
-    if (!albumId) { setIndexStatus(null); return; }
+    if (!albumId) { setIndexStatus(null); setSightRadarReady(false); return; }
     try {
-      const response = await api.get(`/api/albums/${albumId}/index-status`);
+      const response = await api.get(`/api/albums/${albumId}/sightradar/index-status`);
       setIndexStatus(response.data);
+      setSightRadarReady(response.data.status === "ready" && Number(response.data.processed_photos) >= Number(response.data.photos) && Number(response.data.photos) > 0);
     } catch {
       setIndexStatus(null);
+      setSightRadarReady(false);
     }
   }
 
@@ -274,9 +277,9 @@ function App() {
     try {
       const response = await api.post(`/api/albums/${searchAlbum}/sightradar/index`);
       const result = response.data;
-      setIndexStatus({ status: "ready", photos: result.photos_indexed, processed_photos: result.photos_indexed, provider: "sightradar" });
-      setSightRadarReady(result.photos_failed === 0 && result.photos_indexed > 0);
-      notify(`SightRadar indexed ${result.photos_indexed}/${result.photos_total} photos.`);
+      setIndexStatus(result);
+      setSightRadarReady(result.status === "ready" && result.photos_indexed > 0);
+      notify(`SightRadar indexed ${result.photos_indexed}/${result.photos_total} photos in ${formatElapsed(result.elapsed_seconds)}.`);
       if (result.photos_failed > 0) notify(`SightRadar indexed ${result.photos_indexed}/${result.photos_total}; ${result.photos_failed} failed.`);
     } catch (error) {
       setSightRadarReady(false);
@@ -295,6 +298,7 @@ function App() {
     if (!indexReady) { notify("Please wait until album indexing is complete."); return; }
     setSearching(true);
     setSearchResults([]);
+    setSearchElapsed(null);
     try {
       const form = new FormData();
       form.append("reference", reference.file);
@@ -305,7 +309,8 @@ function App() {
       }));
       setSearchResults(matches);
       setSearchReason(response.data.reason || "");
-      notify(`SightRadar found ${matches.length} matching photos.`);
+      setSearchElapsed(response.data.elapsed_seconds ?? null);
+      notify(`SightRadar found ${matches.length} matching photos in ${formatElapsed(response.data.elapsed_seconds)}.`);
     } catch (error) {
       notify(error.response?.data?.detail || "Face search failed.");
       refreshIndexStatus();
@@ -461,7 +466,7 @@ function App() {
                     <div className="index-progress-heading"><div className="index-progress-icon"><ScanFace size={19}/></div><div><strong>{indexRunning ? "Building your face index" : indexReady ? "Your album is ready" : "Album indexing"}</strong><span>{indexRunning ? "Uploading and indexing photos with SightRadar" : indexReady ? "Photos have been indexed by SightRadar" : "Start indexing to prepare your photos for search"}</span></div>{indexRunning ? <RefreshCw className="spin index-live-icon" size={18}/> : indexReady ? <CheckCircle2 className="index-done-icon" size={19}/> : <Clock3 className="index-wait-icon" size={18}/>}</div>
                     <div className="index-progress-track"><div className="index-progress-fill" style={{ width: `${indexReady ? 100 : indexPercent}%` }}/></div>
                     <div className="index-progress-stats"><div><strong>{indexTotal}</strong><span>Photos added</span></div><div><strong>{indexReady ? indexTotal : indexProcessed}</strong><span>Processed</span></div><div><strong>{indexReady ? 0 : indexRemaining}</strong><span>Remaining</span></div></div>
-                    <div className="index-progress-foot"><span>{indexRunning ? "Processing photos…" : indexReady ? "SightRadar index complete" : "Waiting to start"}</span><strong>{indexReady ? 100 : indexPercent}%</strong></div>
+                    <div className="index-progress-foot"><span>{indexRunning ? "Processing photos…" : indexReady ? "Completed in " + formatElapsed(indexStatus?.elapsed_seconds) : "Waiting to start"}</span><strong>{indexReady ? 100 : indexPercent}%</strong></div>
                   </div>
                   <button className="subtle-button" style={{ marginTop: 10, width: "100%", justifyContent: "center" }} disabled={!searchAlbum || indexing} onClick={runIndexing}>
                     {indexing ? <><RefreshCw size={16} className="spin"/> Indexing album...</> : <><ScanFace size={16}/> {sightRadarReady ? "Rebuild SightRadar index" : "Index with SightRadar"}</>}
@@ -493,12 +498,13 @@ function App() {
                   </div>
                 </section>
               </div>
+              {searchElapsed !== null && <div className="operation-timing"><Clock3 size={16}/><span>Search completed in <strong>{formatElapsed(searchElapsed)}</strong></span><span>{searchResults.length} matching photos</span></div>}
               {searchResults.length ? (
                 <div className="photo-grid" style={{ marginTop: 24 }}>
                   {searchResults.map(match => (
                     <button className="photo-card result-photo-card" key={match.photo_id} type="button" onClick={() => setViewPhoto(match)} aria-label={`Open ${match.name} full size`}>
                       <img src={match.url} alt={match.name}/>
-                      <div className="photo-overlay"><span>{match.name} · {(match.similarity * 100).toFixed(1)}%</span><span className="result-open-hint">View full photo</span></div>
+                      <div className="photo-overlay"><span>{match.name} · {match.similarity == null ? "Match" : (match.similarity * 100).toFixed(1) + "%"}</span><span className="result-open-hint">View full photo</span></div>
                     </button>
                   ))}
                 </div>
@@ -559,12 +565,18 @@ function App() {
         <div className="photo-viewer" role="dialog" aria-modal="true" aria-label="Full-size search result photo" onClick={event => event.stopPropagation()}>
           <button className="photo-viewer-close" type="button" onClick={() => setViewPhoto(null)} aria-label="Close photo viewer"><X size={22}/></button>
           <img src={viewPhoto.url} alt={viewPhoto.name}/>
-          <div className="photo-viewer-caption"><strong>{viewPhoto.name}</strong><span>{(viewPhoto.similarity * 100).toFixed(1)}% similarity</span></div>
+          <div className="photo-viewer-caption"><strong>{viewPhoto.name}</strong><span>{viewPhoto.similarity == null ? "Matched by SightRadar" : (viewPhoto.similarity * 100).toFixed(1) + "% similarity"}</span></div>
         </div>
       </div>}
       {notice && <div className="toast"><CheckCircle2 size={18}/>{notice}</div>}
     </div>
   );
+}
+
+function formatElapsed(value) {
+  const seconds = Math.max(0, Number(value) || 0);
+  if (seconds < 60) return seconds.toFixed(2) + " sec";
+  return Math.floor(seconds / 60) + " min " + (seconds % 60).toFixed(1) + " sec";
 }
 
 function PageHeading({ eyebrow, title, subtitle, action }) {
