@@ -70,7 +70,7 @@ class SCRFDDetector:
 
         options = ort.SessionOptions()
         options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-        options.intra_op_num_threads = max(0, int(os.getenv("ORT_INTRA_OP_THREADS", "0")))
+        options.intra_op_num_threads = max(0, int(os.getenv("ORT_INTRA_OP_THREADS", "6")))
         options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
         options.add_session_config_entry(
             "session.intra_op.allow_spinning",
