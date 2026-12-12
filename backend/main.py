@@ -1111,6 +1111,17 @@ def get_sightradar_index_status(album_id: str):
 
 @app.post("/api/albums/{album_id}/sightradar/index")
 def index_album_sightradar(album_id: str):
+    overall_started = time.perf_counter()
+
+    def format_elapsed(seconds: float) -> str:
+        total_seconds = max(0, int(seconds))
+        minutes, seconds_part = divmod(total_seconds, 60)
+        hours, minutes = divmod(minutes, 60)
+        if hours:
+            return f"{hours}h {minutes:02d}m {seconds_part:02d}s"
+        return f"{minutes}m {seconds_part:02d}s"
+
+    print(f"[SIGHTRADAR] Indexing process started for album {album_id}.")
     paths = album_paths(album_id)
     client = SightRadarClient()
     collection_id = client.collection_id(album_id)
@@ -1132,7 +1143,7 @@ def index_album_sightradar(album_id: str):
                 photo_count=excluded.photo_count, last_error=NULL
         """, (album_id, collection_id, len(photos)))
 
-    started = time.perf_counter()
+    indexing_started = time.perf_counter()
     indexed_now = 0
     failed = []
 
@@ -1157,9 +1168,11 @@ def index_album_sightradar(album_id: str):
         return payload, time.perf_counter() - photo_started
 
     print(
-        f"[SIGHTRADAR] Starting {len(pending_photos)} new photo uploads "
-        f"with {worker_count} workers."
+        f"[SIGHTRADAR] Upload/index stage started: {len(pending_photos)} new photos, "
+        f"{len(existing)} already indexed, {worker_count} workers."
     )
+    if not pending_photos:
+        print("[SIGHTRADAR] No new photos to index; checking final status.")
 
     with ThreadPoolExecutor(
         max_workers=worker_count, thread_name_prefix="sightradar-index"
@@ -1200,7 +1213,8 @@ def index_album_sightradar(album_id: str):
                     f"[SIGHTRADAR] Failed {photo['original_name']}: {exc}"
                 )
 
-            elapsed_total = time.perf_counter() - started
+            indexing_elapsed = time.perf_counter() - indexing_started
+            overall_elapsed = time.perf_counter() - overall_started
             with get_connection() as connection:
                 processed = connection.execute(
                     "SELECT COUNT(*) FROM sightradar_indexed_photos WHERE album_id = ?",
@@ -1216,9 +1230,22 @@ def index_album_sightradar(album_id: str):
                     SET status='indexing', processed_photo_count=?,
                         face_count=?, elapsed_seconds=?
                     WHERE album_id=?
-                """, (processed, face_total, elapsed_total, album_id))
+                """, (processed, face_total, indexing_elapsed, album_id))
 
-    elapsed_total = time.perf_counter() - started
+            completed_new = indexed_now + len(failed)
+            remaining_new = max(0, len(pending_photos) - completed_new)
+            average_seconds = indexing_elapsed / completed_new if completed_new else 0
+            eta_seconds = average_seconds * remaining_new
+            print(
+                f"[SIGHTRADAR] Progress: {completed_new}/{len(pending_photos)} new photos "
+                f"| indexed={indexed_now} failed={len(failed)} "
+                f"| indexing elapsed={format_elapsed(indexing_elapsed)} "
+                f"| overall elapsed={format_elapsed(overall_elapsed)} "
+                f"| estimated remaining={format_elapsed(eta_seconds)}"
+            )
+
+    elapsed_total = time.perf_counter() - indexing_started
+    overall_elapsed_total = time.perf_counter() - overall_started
     final_state = (
         "failed" if failed and not indexed_now and not existing
         else ("partial" if failed else "ready")
@@ -1245,6 +1272,17 @@ def index_album_sightradar(album_id: str):
             final_state, "; ".join(item["error"] for item in failed[:3]) or None,
             album_id,
         ))
+    print(
+        f"[SIGHTRADAR] Indexing stage finished in {format_elapsed(elapsed_total)} "
+        f"({elapsed_total / 60:.2f} minutes)."
+    )
+    print(
+        f"[SIGHTRADAR] OVERALL process finished in "
+        f"{format_elapsed(overall_elapsed_total)} "
+        f"({overall_elapsed_total / 60:.2f} minutes) "
+        f"| status={final_state} | indexed={indexed_now} | failed={len(failed)}."
+    )
+
     return {
         **_sightradar_state(album_id),
         "photos_total": len(photos),
@@ -1253,6 +1291,7 @@ def index_album_sightradar(album_id: str):
         "photos_failed": len(failed),
         "failed": failed[:20],
         "elapsed_seconds": round(elapsed_total, 3),
+        "overall_elapsed_seconds": round(overall_elapsed_total, 3),
     }
 
 
