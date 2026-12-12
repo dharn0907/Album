@@ -450,7 +450,7 @@ function App() {
               <div className="search-layout">
                 <section className="search-panel">
                   <div className="panel-heading"><div className="step-number">01</div><div><h3>Select an album</h3><p>Choose where you want to search.</p></div></div>
-                  <select className="album-select" value={searchAlbum} onChange={e => { setSearchAlbum(e.target.value); setSearchResults([]); refreshIndexStatus(e.target.value); }}>
+                  <select className="album-select" value={searchAlbum} onChange={e => { setSearchAlbum(e.target.value); setSearchResults([]); setSearchReason(""); setSightRadarReady(false); refreshIndexStatus(e.target.value); }}>
                     <option value="">Choose an album...</option>
                     {albums.map(a => <option key={a.id} value={a.id}>{a.name}</option>)}
                   </select>
