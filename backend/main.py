@@ -1218,6 +1218,33 @@ def index_album_sightradar(album_id: str):
                     WHERE album_id=?
                 """, (processed, face_total, elapsed_total, album_id))
 
+    elapsed_total = time.perf_counter() - started
+    final_state = (
+        "failed" if failed and not indexed_now and not existing
+        else ("partial" if failed else "ready")
+    )
+    with get_connection() as connection:
+        processed = connection.execute(
+            "SELECT COUNT(*) FROM sightradar_indexed_photos WHERE album_id = ?",
+            (album_id,),
+        ).fetchone()[0]
+        face_total = connection.execute(
+            "SELECT COALESCE(SUM(indexed_face_count), 0) "
+            "FROM sightradar_indexed_photos WHERE album_id = ?",
+            (album_id,),
+        ).fetchone()[0]
+        connection.execute("""
+            UPDATE sightradar_album_state
+            SET status=?, photo_count=?, processed_photo_count=?, face_count=?,
+                elapsed_seconds=?,
+                indexed_at=CASE WHEN ?='ready' THEN CURRENT_TIMESTAMP ELSE indexed_at END,
+                last_error=?
+            WHERE album_id=?
+        """, (
+            final_state, len(photos), processed, face_total, elapsed_total,
+            final_state, "; ".join(item["error"] for item in failed[:3]) or None,
+            album_id,
+        ))
     return {
         **_sightradar_state(album_id),
         "photos_total": len(photos),
