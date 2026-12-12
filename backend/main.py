@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import gc
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 import io
 import json
@@ -1135,43 +1135,73 @@ def index_album_sightradar(album_id: str):
     started = time.perf_counter()
     indexed_now = 0
     failed = []
-    for photo in photos:
-        if photo["id"] in existing:
-            continue
+
+    # SightRadar calls are network-bound. Use a small bounded pool so several
+    # photos can upload/index concurrently without flooding the provider.
+    try:
+        max_workers = max(1, min(int(os.getenv("SIGHTRADAR_INDEX_WORKERS", "3")), 5))
+    except ValueError:
+        max_workers = 3
+    pending_photos = [photo for photo in photos if photo["id"] not in existing]
+
+    def _index_one_photo(photo):
         image_path = paths["photos"] / photo["filename"]
         photo_started = time.perf_counter()
-        try:
-            if not image_path.is_file():
-                raise RuntimeError("Local photo file is missing.")
-            payload = client.index_photo(
-                collection_id, photo["id"], image_path.read_bytes(), photo["filename"]
-            )
-            elapsed = time.perf_counter() - photo_started
-            detected = int(payload.get("detected_face_count", payload.get("indexed", 0)) or 0)
-            indexed_faces = int(payload.get("indexed", 0) or 0)
+        if not image_path.is_file():
+            raise RuntimeError("Local photo file is missing.")
+        payload = client.index_photo(
+            collection_id, photo["id"], image_path.read_bytes(), photo["filename"]
+        )
+        return payload, time.perf_counter() - photo_started
+
+    with ThreadPoolExecutor(
+        max_workers=max_workers, thread_name_prefix="sightradar-index"
+    ) as executor:
+        future_to_photo = {
+            executor.submit(_index_one_photo, photo): photo
+            for photo in pending_photos
+        }
+        for future in as_completed(future_to_photo):
+            photo = future_to_photo[future]
+            try:
+                payload, elapsed = future.result()
+                detected = int(payload.get("detected_face_count", payload.get("indexed", 0)) or 0)
+                indexed_faces = int(payload.get("indexed", 0) or 0)
+                with get_connection() as connection:
+                    connection.execute("""
+                        INSERT OR REPLACE INTO sightradar_indexed_photos(
+                            album_id, photo_id, detected_face_count, indexed_face_count, elapsed_seconds
+                        ) VALUES (?, ?, ?, ?, ?)
+                    """, (album_id, photo["id"], detected, indexed_faces, elapsed))
+                indexed_now += 1
+                print(
+                    f"[SIGHTRADAR] {photo['original_name']} indexed "
+                    f"({indexed_now}/{len(pending_photos)} new; workers={max_workers}; "
+                    f"faces={indexed_faces}; {elapsed:.2f}s)"
+                )
+            except Exception as exc:
+                failed.append({
+                    "photo_id": photo["id"],
+                    "name": photo["original_name"],
+                    "error": str(exc),
+                })
+
+            elapsed_total = time.perf_counter() - started
             with get_connection() as connection:
+                processed = connection.execute(
+                    "SELECT COUNT(*) FROM sightradar_indexed_photos WHERE album_id = ?",
+                    (album_id,),
+                ).fetchone()[0]
+                face_total = connection.execute(
+                    "SELECT COALESCE(SUM(indexed_face_count), 0) "
+                    "FROM sightradar_indexed_photos WHERE album_id = ?",
+                    (album_id,),
+                ).fetchone()[0]
                 connection.execute("""
-                    INSERT OR REPLACE INTO sightradar_indexed_photos(
-                        album_id, photo_id, detected_face_count, indexed_face_count, elapsed_seconds
-                    ) VALUES (?, ?, ?, ?, ?)
-                """, (album_id, photo["id"], detected, indexed_faces, elapsed))
-            indexed_now += 1
-        except Exception as exc:
-            failed.append({"photo_id": photo["id"], "name": photo["original_name"], "error": str(exc)})
-        elapsed_total = time.perf_counter() - started
-        with get_connection() as connection:
-            processed = connection.execute(
-                "SELECT COUNT(*) FROM sightradar_indexed_photos WHERE album_id = ?", (album_id,)
-            ).fetchone()[0]
-            face_total = connection.execute(
-                "SELECT COALESCE(SUM(indexed_face_count), 0) FROM sightradar_indexed_photos WHERE album_id = ?",
-                (album_id,),
-            ).fetchone()[0]
-            connection.execute("""
-                UPDATE sightradar_album_state
-                SET status='indexing', processed_photo_count=?, face_count=?, elapsed_seconds=?
-                WHERE album_id=?
-            """, (processed, face_total, elapsed_total, album_id))
+                    UPDATE sightradar_album_state
+                    SET status='indexing', processed_photo_count=?, face_count=?, elapsed_seconds=?
+                    WHERE album_id=?
+                """, (processed, face_total, elapsed_total, album_id))
 
     elapsed_total = time.perf_counter() - started
     final_state = "failed" if failed and not indexed_now and not existing else ("partial" if failed else "ready")
